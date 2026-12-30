@@ -1962,8 +1962,31 @@ static void WEBGPU_INTERNAL_ClearComputePassBindings(WebGPUCommandBuffer *cmdBuf
     cmdBuf->computeStageBinds.readWriteStorageBindGroupOutdated = true;
 }
 
-static void WEBGPU_INTERNAL_FreeCommandBuffer(WebGPUCommandBuffer *cmdBuf)
+static void WEBGPU_INTERNAL_ReleaseTrackedResources(WebGPUSubmittedCommandBuffer *submitted)
 {
+    for (Uint32 i = 0; i < submitted->usedBufferCount; ++i) {
+        (void)SDL_AtomicDecRef(&submitted->usedBuffers[i]->referenceCount);
+    }
+    for (Uint32 i = 0; i < submitted->usedTextureCount; ++i) {
+        (void)SDL_AtomicDecRef(&submitted->usedTextures[i]->referenceCount);
+    }
+    SDL_free(submitted->usedBuffers);
+    SDL_free(submitted->usedTextures);
+}
+
+static void WEBGPU_INTERNAL_FreeCommandBuffer(WebGPUCommandBuffer *cmdBuf, bool submitted)
+{
+    wgpuCommandEncoderRelease(cmdBuf->encoder);
+    // Only submitted commands transfer their resource references to a fence.
+    if (!submitted) {
+        WEBGPU_INTERNAL_ReleaseTrackedResources(&cmdBuf->submitted);
+    }
+    for (Uint32 i = 0; i < cmdBuf->swapchainTextureCount; ++i) {
+        WEBGPU_INTERNAL_QueueTextureContainerForRelease(cmdBuf->renderer, cmdBuf->acquiredSwapchainTextures[i]);
+    }
+    for (Uint32 i = 0; i < cmdBuf->numQueuedUniformUploads; ++i) {
+        SDL_free(cmdBuf->queuedUniformUploads[i].data);
+    }
     SDL_free(cmdBuf->surfaces);
     SDL_free(cmdBuf->acquiredSwapchainTextures);
     SDL_free(cmdBuf->queuedUniformUploads);
@@ -2957,16 +2980,7 @@ static void WEBGPU_INTERNAL_HandlePendingDestroys(WebGPURenderer *renderer)
 
                 break;
             case WEBGPU_QUEUED_DESTROY_SUBMITTED_COMMAND_BUFFER:
-                for (int j = 0; j < current->resource.submittedCommandBuffer->usedBufferCount; j++) {
-                    (void)SDL_AtomicDecRef(&current->resource.submittedCommandBuffer->usedBuffers[j]->referenceCount);
-                }
-
-                for (int j = 0; j < current->resource.submittedCommandBuffer->usedTextureCount; j++) {
-                    (void)SDL_AtomicDecRef(&current->resource.submittedCommandBuffer->usedTextures[j]->referenceCount);
-                }
-
-                SDL_free(current->resource.submittedCommandBuffer->usedTextures);
-                SDL_free(current->resource.submittedCommandBuffer->usedBuffers);
+                WEBGPU_INTERNAL_ReleaseTrackedResources(current->resource.submittedCommandBuffer);
                 SDL_free(current->resource.submittedCommandBuffer->fence);
                 SDL_free(current->resource.submittedCommandBuffer);
 
@@ -6096,7 +6110,6 @@ static void WEBGPU_INTERNAL_UploadQueuedUniformData(WebGPUCommandBuffer *cmdBuf)
         WebGPUQueuedUniformDataUpload upload = cmdBuf->queuedUniformUploads[i];
 
         wgpuQueueWriteBuffer(cmdBuf->queue, cmdBuf->renderer->uniformBuffers[upload.slot]->activeBuffer->buffer, upload.offset, upload.data, upload.length);
-        SDL_free(upload.data);
     }
 }
 
@@ -6108,8 +6121,6 @@ static bool WEBGPU_Submit(SDL_GPUCommandBuffer *commandBuffer)
 
     SDL_LockMutex(renderer->submittingCommandBufferLock);
 
-    WEBGPU_INTERNAL_UploadQueuedUniformData(wrapper);
-
 #ifdef _MSC_VER
     WGPUCommandBuffer cmdBuf = wgpuCommandEncoderFinish((((WebGPUCommandBuffer *)commandBuffer)->encoder), &(WGPUCommandBufferDescriptor)WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT);
 #else
@@ -6117,11 +6128,12 @@ static bool WEBGPU_Submit(SDL_GPUCommandBuffer *commandBuffer)
 #endif
 
     if (!cmdBuf) {
-        SDL_GPU_FreePreSubmitCallbacks(commandBuffer);
-        SDL_free(commandBuffer);
+        WEBGPU_INTERNAL_FreeCommandBuffer(wrapper, false);
         SDL_UnlockMutex(renderer->submittingCommandBufferLock);
-        return false;
+        return SDL_SetError("Failed to finish WebGPU command encoder");
     }
+
+    WEBGPU_INTERNAL_UploadQueuedUniformData(wrapper);
 
     // Run pre-submit callbacks immediately before submitting to the WebGPU queue
     SDL_GPU_RunPreSubmitCallbacks(commandBuffer);
@@ -6141,12 +6153,6 @@ static bool WEBGPU_Submit(SDL_GPUCommandBuffer *commandBuffer)
         wgpuSurfacePresent(wrapper->surfaces[i]);
     }
 #endif
-    for (int i = 0; i < wrapper->swapchainTextureCount; i++) {
-        WebGPUTextureContainer *container = wrapper->acquiredSwapchainTextures[i];
-
-        WEBGPU_INTERNAL_QueueTextureContainerForRelease(renderer, container);
-    }
-    wgpuCommandEncoderRelease(wrapper->encoder);
     wgpuCommandBufferRelease(cmdBuf);
 
     SDL_AtomicIncRef(&renderer->numSubmissions);
@@ -6154,7 +6160,7 @@ static bool WEBGPU_Submit(SDL_GPUCommandBuffer *commandBuffer)
     // We'll be freeing the "command buffer", so any usage of it will be undefined behaviour.
     // Don't. The docs tell you not to.
 
-    WEBGPU_INTERNAL_FreeCommandBuffer(wrapper);
+    WEBGPU_INTERNAL_FreeCommandBuffer(wrapper, true);
 
     SDL_UnlockMutex(renderer->submittingCommandBufferLock);
 
@@ -6164,9 +6170,10 @@ static bool WEBGPU_Submit(SDL_GPUCommandBuffer *commandBuffer)
 static SDL_GPUFence *WEBGPU_SubmitAndAcquireFence(SDL_GPUCommandBuffer *commandBuffer)
 {
     WGPUQueue queue = ((WebGPUCommandBuffer *)commandBuffer)->queue;
-    WEBGPU_Submit(commandBuffer);
+    if (!WEBGPU_Submit(commandBuffer)) {
+        return NULL;
+    }
 
-    // I hate this. I'm not sure why I do, but I do. -- TheStickmahn
     return (SDL_GPUFence *)WEBGPU_INTERNAL_CreateFence(queue);
 }
 
@@ -6563,10 +6570,7 @@ static void WEBGPU_INTERNAL_InitQuerySets(WebGPURenderer *renderer)
 
 static bool WEBGPU_Cancel(SDL_GPUCommandBuffer *commandBuffer)
 {
-    // this function sucks but it's better than nothing
-
     WebGPUCommandBuffer *cmdBuf = (WebGPUCommandBuffer *)commandBuffer;
-    WGPUCommandBuffer finishedCmdBuf = NULL;
 
     if (cmdBuf->common.render_pass.in_progress) {
         SDL_LogError(SDL_LOG_CATEGORY_GPU, "Unresolved render pass, cannot cancel!");
@@ -6579,24 +6583,8 @@ static bool WEBGPU_Cancel(SDL_GPUCommandBuffer *commandBuffer)
         return false;
     }
 
-    // Since WebGPU sucks, we can't just "cancel" a command encoder.
-    // We'll have to finish the command encoder and then just drop it.
-    finishedCmdBuf = wgpuCommandEncoderFinish(cmdBuf->encoder, NULL);
-
-    if (!finishedCmdBuf) {
-        SDL_LogError(SDL_LOG_CATEGORY_GPU, "Failed to finish command encoder, cannot cancel!");
-        return false;
-    }
-
-    wgpuCommandBufferRelease(finishedCmdBuf);
-    wgpuCommandEncoderRelease(cmdBuf->encoder);
-
-    for (int i = 0; i < cmdBuf->numQueuedUniformUploads; i++) {
-        WebGPUQueuedUniformDataUpload upload = cmdBuf->queuedUniformUploads[i];
-        SDL_free(upload.data);
-    }
-
-    WEBGPU_INTERNAL_FreeCommandBuffer(cmdBuf);
+    // Discard the encoder without finalizing or submitting its commands.
+    WEBGPU_INTERNAL_FreeCommandBuffer(cmdBuf, false);
 
     return true;
 }
