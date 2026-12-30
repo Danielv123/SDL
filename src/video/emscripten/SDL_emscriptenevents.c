@@ -855,6 +855,76 @@ typedef struct Emscripten_PointerEvent
     float rotation;
 } Emscripten_PointerEvent;
 
+static SDL_WindowID mouse_touch_window_id;
+
+static SDL_MouseButtonFlags Emscripten_GetMouseButtons(void)
+{
+    // Only release the mouse pointer. Touch and pen can be pressed at the same time.
+    const SDL_Mouse *mouse = SDL_GetMouse();
+    for (int i = 0; i < mouse->num_sources; ++i) {
+        if (mouse->sources[i].mouseID == SDL_DEFAULT_MOUSE_ID) {
+            return mouse->sources[i].buttonstate;
+        }
+    }
+    return 0;
+}
+
+static void Emscripten_ReleaseMouseCapture(void)
+{
+    SDL_VideoDevice *device = SDL_GetVideoDevice();
+    if (!device || Emscripten_GetMouseButtons()) {
+        return;
+    }
+
+    // A pointerup or pointercancel can arrive on a different canvas. Clear
+    // capture on the original window without dropping another window's focus.
+    bool lose_focus = false;
+    for (SDL_Window *window = device->windows; window; window = window->next) {
+        if (window->internal && (window->flags & SDL_WINDOW_MOUSE_CAPTURE)) {
+            window->flags &= ~SDL_WINDOW_MOUSE_CAPTURE;
+            if (window->internal->mouse_focus_loss_pending) {
+                window->internal->mouse_focus_loss_pending = false;
+                if (window == SDL_GetMouseFocus()) {
+                    lose_focus = true;
+                }
+            }
+        }
+    }
+    if (lose_focus) {
+        SDL_SetMouseFocus(NULL);
+    }
+}
+
+static void Emscripten_ReleaseMouseButton(SDL_WindowData *data, Uint8 button, bool canceled)
+{
+    const SDL_Mouse *mouse = SDL_GetMouse();
+    // Don't refocus a window that was hidden during the drag.
+    SDL_Window *target = mouse->focus == data->window ? data->window : NULL;
+    if (button == SDL_BUTTON_LEFT) {
+        const SDL_WindowID origin = mouse_touch_window_id;
+        mouse_touch_window_id = 0;
+        // A document-level release can arrive on a different window. Finish
+        // the emulated touch on its original window without changing focus.
+        if (mouse->mouse_touch_events && (!target || target->id != origin)) {
+            SDL_SendTouch(0, SDL_MOUSE_TOUCHID, SDL_BUTTON_LEFT, origin ? SDL_GetWindowFromID(origin) : NULL,
+                          canceled ? SDL_EVENT_FINGER_CANCELED : SDL_EVENT_FINGER_UP, 0.0f, 0.0f, 1.0f);
+            target = NULL;
+        }
+    }
+    SDL_SendMouseButton(0, target, SDL_DEFAULT_MOUSE_ID, button, false);
+    Emscripten_ReleaseMouseCapture();
+}
+
+static void Emscripten_ReleaseMouseButtons(SDL_WindowData *data, bool canceled)
+{
+    const SDL_MouseButtonFlags buttons = Emscripten_GetMouseButtons();
+    for (Uint8 button = SDL_BUTTON_LEFT; button <= SDL_BUTTON_X2; ++button) {
+        if (buttons & SDL_BUTTON_MASK(button)) {
+            Emscripten_ReleaseMouseButton(data, button, canceled);
+        }
+    }
+}
+
 static void Emscripten_HandleMouseButton(SDL_WindowData *window_data, const Emscripten_PointerEvent *event)
 {
     Uint8 sdl_button;
@@ -878,26 +948,32 @@ static void Emscripten_HandleMouseButton(SDL_WindowData *window_data, const Emsc
             if (mouse->relative_mode && !window_data->has_pointer_lock) {
                 emscripten_request_pointerlock(window_data->canvas_id, 0); // try to regrab lost pointer lock.
             }
-        }
-
-        SDL_SendMouseButton(0, window_data->window, SDL_DEFAULT_MOUSE_ID, sdl_button, down);
-
-        // We have an imaginary mouse capture, because we need SDL to not drop our imaginary mouse focus when we leave the canvas.
-        if (mouse->auto_capture) {
-            if (SDL_GetMouseState(NULL, NULL) != 0) {
+            if (mouse->mouse_touch_events && sdl_button == SDL_BUTTON_LEFT) {
+                mouse_touch_window_id = window_data->window->id;
+            }
+            SDL_SendMouseButton(0, window_data->window, SDL_DEFAULT_MOUSE_ID, sdl_button, true);
+            // Keep focus while dragging outside the canvas.
+            if (mouse->auto_capture && Emscripten_GetMouseButtons()) {
                 window_data->window->flags |= SDL_WINDOW_MOUSE_CAPTURE;
-            } else {
-                window_data->window->flags &= ~SDL_WINDOW_MOUSE_CAPTURE;
             }
-        }
-
-        if (!down && window_data->mouse_focus_loss_pending) {
-            window_data->mouse_focus_loss_pending = (window_data->window->flags & SDL_WINDOW_MOUSE_CAPTURE) != 0;
-            if (!window_data->mouse_focus_loss_pending) {
-                SDL_SetMouseFocus(NULL);
-            }
+        } else if (Emscripten_GetMouseButtons() & SDL_BUTTON_MASK(sdl_button)) {
+            // The same pointerup can also reach the document listener.
+            Emscripten_ReleaseMouseButton(window_data, sdl_button, false);
         }
     }
+}
+
+static bool Emscripten_GetPointerPosition(SDL_WindowData *data, const Emscripten_PointerEvent *event, float *x, float *y)
+{
+    double w, h;
+    if (emscripten_get_element_css_size(data->canvas_id, &w, &h) != EMSCRIPTEN_RESULT_SUCCESS || w <= 0 || h <= 0) {
+        // The canvas may have collapsed during a gesture. Keep the last
+        // position, but still process button releases and focus changes.
+        return false;
+    }
+    *x = (float)((data->has_pointer_lock ? event->movementX : event->targetX) * (data->window->w / w));
+    *y = (float)((data->has_pointer_lock ? event->movementY : event->targetY) * (data->window->h / h));
+    return true;
 }
 
 static void Emscripten_UpdateMouseFromEvent(SDL_WindowData *window_data, const Emscripten_PointerEvent *event)
@@ -913,23 +989,10 @@ static void Emscripten_UpdateMouseFromEvent(SDL_WindowData *window_data, const E
         return;
     }
 
-    // rescale (in case canvas is being scaled)
-    double client_w, client_h;
-    emscripten_get_element_css_size(window_data->canvas_id, &client_w, &client_h);
-    const double xscale = window_data->window->w / client_w;
-    const double yscale = window_data->window->h / client_h;
-
-    const bool isPointerLocked = window_data->has_pointer_lock;
     float mx, my;
-    if (isPointerLocked) {
-        mx = (float)(event->movementX * xscale);
-        my = (float)(event->movementY * yscale);
-    } else {
-        mx = (float)(event->targetX * xscale);
-        my = (float)(event->targetY * yscale);
+    if (Emscripten_GetPointerPosition(window_data, event, &mx, &my)) {
+        SDL_SendMouseMotion(0, window_data->window, SDL_DEFAULT_MOUSE_ID, window_data->has_pointer_lock, mx, my);
     }
-
-    SDL_SendMouseMotion(0, window_data->window, SDL_DEFAULT_MOUSE_ID, isPointerLocked, mx, my);
 
     Emscripten_HandleMouseButton(window_data, event);
 }
@@ -943,35 +1006,27 @@ static void Emscripten_UpdateTouchFromEvent(SDL_WindowData *window_data, const E
         return;
     }
 
-    double client_w, client_h;
-    emscripten_get_element_css_size(window_data->canvas_id, &client_w, &client_h);
-
     const SDL_FingerID id = event->pointerid + 1;
-    float x, y;
-    if (client_w <= 1) {
-        x = 0.5f;
-    } else {
-        x = event->targetX / (client_w - 1);
-    }
-    if (client_h <= 1) {
-        y = 0.5f;
-    } else {
-        y = event->targetY / (client_h - 1);
-    }
-
     const bool down = (event->buttons & 1) != 0;
-    if (event->button == 0) {  // touch is starting or ending if this is zero (-1 means "no change").
-        if (down) {
+    double w, h;
+    float x = 0.5f, y = 0.5f;
+    if (emscripten_get_element_css_size(window_data->canvas_id, &w, &h) == EMSCRIPTEN_RESULT_SUCCESS && w > 0 && h > 0) {
+        if (w > 1) {
+            x = (float)(event->targetX / (w - 1));
+        }
+        if (h > 1) {
+            y = (float)(event->targetY / (h - 1));
+        }
+
+        if (event->button == 0 && down) {
             SDL_SendTouch(0, deviceId, id, window_data->window, SDL_EVENT_FINGER_DOWN, x, y, 1.0f);
         }
+        SDL_SendTouchMotion(0, deviceId, id, window_data->window, x, y, 1.0f);
     }
 
-    SDL_SendTouchMotion(0, deviceId, id, window_data->window, x, y, 1.0f);
-
-    if (event->button == 0) {  // touch is starting or ending if this is zero (-1 means "no change").
-        if (!down) {
-            SDL_SendTouch(0, deviceId, id, window_data->window, SDL_EVENT_FINGER_UP, x, y, 1.0f);
-        }
+    if (event->button == 0 && !down) {
+        // SDL_SendTouch uses the finger's last motion coordinates on release.
+        SDL_SendTouch(0, deviceId, id, window_data->window, SDL_EVENT_FINGER_UP, x, y, 1.0f);
     }
 }
 
@@ -980,23 +1035,10 @@ static void Emscripten_UpdatePenFromEvent(SDL_WindowData *window_data, const Ems
     SDL_assert(event->pointer_type == PTRTYPE_PEN);
     const SDL_PenID pen = SDL_FindPenByHandle((void *) (size_t) 1);   // something > 0 for the single pen handle.
     if (pen) {
-        // rescale (in case canvas is being scaled)
-        double client_w, client_h;
-        emscripten_get_element_css_size(window_data->canvas_id, &client_w, &client_h);
-        const double xscale = window_data->window->w / client_w;
-        const double yscale = window_data->window->h / client_h;
-
-        const bool isPointerLocked = window_data->has_pointer_lock;
         float mx, my;
-        if (isPointerLocked) {
-            mx = (float)(event->movementX * xscale);
-            my = (float)(event->movementY * yscale);
-        } else {
-            mx = (float)(event->targetX * xscale);
-            my = (float)(event->targetY * yscale);
+        if (Emscripten_GetPointerPosition(window_data, event, &mx, &my)) {
+            SDL_SendPenMotion(0, pen, window_data->window, mx, my);
         }
-
-        SDL_SendPenMotion(0, pen, window_data->window, mx, my);
 
         if (event->button == 0) {  // pen touch
             bool down = ((event->buttons & 1) != 0);
@@ -1043,17 +1085,9 @@ static void Emscripten_HandleMouseFocus(SDL_WindowData *window_data, const Emscr
         return;
     }
 
-    const bool isPointerLocked = window_data->has_pointer_lock;
-
-    if (!isPointerLocked) {
-        // rescale (in case canvas is being scaled)
-        float mx, my;
-        double client_w, client_h;
-        emscripten_get_element_css_size(window_data->canvas_id, &client_w, &client_h);
-
-        mx = (float)(event->targetX * (window_data->window->w / client_w));
-        my = (float)(event->targetY * (window_data->window->h / client_h));
-        SDL_SendMouseMotion(0, window_data->window, SDL_GLOBAL_MOUSE_ID, isPointerLocked, mx, my);
+    float mx, my;
+    if (!window_data->has_pointer_lock && Emscripten_GetPointerPosition(window_data, event, &mx, &my)) {
+        SDL_SendMouseMotion(0, window_data->window, SDL_GLOBAL_MOUSE_ID, false, mx, my);
     }
 
     if (isenter && window_data->mouse_focus_loss_pending) {
@@ -1103,12 +1137,25 @@ EMSCRIPTEN_KEEPALIVE void Emscripten_HandlePointerEnter(SDL_WindowData *window_d
     }
 }
 
-static void Emscripten_HandlePenLeave(SDL_WindowData *window_data, const Emscripten_PointerEvent *event)
+static void Emscripten_HandlePenLeave(SDL_WindowData *window_data, const Emscripten_PointerEvent *event, bool canceled)
 {
     const SDL_PenID pen = SDL_FindPenByHandle((void *) (size_t) 1);   // something > 0 for the single pen handle.
     if (pen) {
-        Emscripten_UpdatePointerFromEvent(window_data, event);  // last data updates?
-        SDL_SendPenProximity(0, pen, window_data->window, false, false);
+        const SDL_PenInputFlags state = SDL_GetPenStatus(pen, NULL, 0);
+        if (canceled) {
+            // pointercancel need not identify the active tip. Release it at the
+            // last position, then clear side buttons before a possible reentry.
+            if (state & SDL_PEN_INPUT_DOWN) {
+                SDL_SendPenTouch(0, pen, window_data->window, (state & SDL_PEN_INPUT_ERASER_TIP) != 0, false);
+            }
+            if (state & SDL_PEN_INPUT_IN_PROXIMITY) {
+                SDL_SendPenAxis(0, pen, window_data->window, SDL_PEN_AXIS_PRESSURE, 0.0f);
+                SDL_SendPenProximity(0, pen, window_data->window, false, true);
+            }
+        } else if (state & SDL_PEN_INPUT_IN_PROXIMITY) {
+            Emscripten_UpdatePenFromEvent(window_data, event);
+            SDL_SendPenProximity(0, pen, window_data->window, false, false);
+        }
     }
 }
 
@@ -1121,32 +1168,25 @@ static void Emscripten_HandleTouchCancel(SDL_WindowData *window_data, const Emsc
         return;
     }
 
-    double client_w, client_h;
-    emscripten_get_element_css_size(window_data->canvas_id, &client_w, &client_h);
-
+    // A canceled finger also keeps its last valid coordinates.
     const SDL_FingerID id = event->pointerid + 1;
-    float x, y;
-    if (client_w <= 1) {
-        x = 0.5f;
-    } else {
-        x = event->targetX / (client_w - 1);
-    }
-    if (client_h <= 1) {
-        y = 0.5f;
-    } else {
-        y = event->targetY / (client_h - 1);
-    }
-
-    SDL_SendTouch(0, deviceId, id, window_data->window, SDL_EVENT_FINGER_CANCELED, x, y, 1.0f);
+    SDL_SendTouch(0, deviceId, id, window_data->window, SDL_EVENT_FINGER_CANCELED, 0.0f, 0.0f, 1.0f);
 }
 
-EMSCRIPTEN_KEEPALIVE void Emscripten_HandlePointerLeave(SDL_WindowData *window_data, const Emscripten_PointerEvent *event)
+EMSCRIPTEN_KEEPALIVE void Emscripten_HandlePointerLeave(SDL_WindowData *window_data, const Emscripten_PointerEvent *event, bool canceled)
 {
     SDL_assert(event != NULL);
     if (event->pointer_type == PTRTYPE_MOUSE) {
-        Emscripten_HandleMouseFocus(window_data, event, false);
+        if (canceled && window_data->owns_canvas) {
+            // The browser cancels the whole mouse pointer even if another
+            // SDL window gained focus during the drag.
+            Emscripten_ReleaseMouseButtons(window_data, true);
+        }
+        if (SDL_GetMouseFocus() == window_data->window) {
+            Emscripten_HandleMouseFocus(window_data, event, false);
+        }
     } else if (event->pointer_type == PTRTYPE_PEN) {
-        Emscripten_HandlePenLeave(window_data, event);
+        Emscripten_HandlePenLeave(window_data, event, canceled);
     } else if (event->pointer_type == PTRTYPE_TOUCH) {
         Emscripten_HandleTouchCancel(window_data, event);
     } else {
@@ -1209,45 +1249,41 @@ static void Emscripten_set_pointer_event_callbacks(SDL_WindowData *data)
     Emscripten_prep_pointer_event_callbacks();
 
     MAIN_THREAD_EM_ASM({
-        var target = document.querySelector(UTF8ToString($1));
-        if (target) {
-            var SDL3 = Module['SDL3'];
-            var data = $0;
-            target.sdlEventHandlerPointerEnter = function(event) {
-                var rect = target.getBoundingClientRect();
-                var d = SDL3.makePointerEventCStruct(rect.left, rect.top, event);
-                if (d != 0)
-                {
-                    _Emscripten_HandlePointerEnter(SDL3.JSVarToCPtr(data), d);
-                    _SDL_free(d);
-                }
-            };
-            target.sdlEventHandlerPointerLeave = function(event) {
-                var rect = target.getBoundingClientRect();
-                var d = SDL3.makePointerEventCStruct(rect.left, rect.top, event);
-                if (d != 0)
-                {
-                    _Emscripten_HandlePointerLeave(SDL3.JSVarToCPtr(data), d);
-                    _SDL_free(d);
-                }
-            };
-            target.sdlEventHandlerPointerGeneric = function(event) {
-                var rect = target.getBoundingClientRect();
-                var d = SDL3.makePointerEventCStruct(rect.left, rect.top, event);
-                if (d != 0)
-                {
-                    _Emscripten_HandlePointerGeneric(SDL3.JSVarToCPtr(data), d);
-                    _SDL_free(d);
-                }
-            };
+        const target = document.querySelector(UTF8ToString($1));
+        if (!target) {
+            return;
+        }
+        const SDL3 = Module['SDL3'];
+        const data = SDL3.JSVarToCPtr($0);
+        const handlers = SDL3.pointerHandlers || (SDL3.pointerHandlers = new Map());
+        const events = (["pointerenter", "pointerleave", "pointercancel", "pointerdown", "pointermove", "pointerup"]);
 
-            target.style.touchAction = "none";  // or mobile devices will scroll as your touch moves across the element.
-            target.addEventListener("pointerenter", target.sdlEventHandlerPointerEnter);
-            target.addEventListener("pointerleave", target.sdlEventHandlerPointerLeave);
-            target.addEventListener("pointercancel", target.sdlEventHandlerPointerLeave);
-            target.addEventListener("pointerdown", target.sdlEventHandlerPointerGeneric);
-            target.addEventListener("pointermove", target.sdlEventHandlerPointerGeneric);
-            target.addEventListener("pointerup", target.sdlEventHandlerPointerGeneric);
+        function handlePointer(event) {
+            const rect = target.getBoundingClientRect();
+            const ptr = SDL3.makePointerEventCStruct(rect.left, rect.top, event);
+            if (ptr) {
+                try {
+                    if (event.type === "pointerenter") {
+                        _Emscripten_HandlePointerEnter(data, ptr);
+                    } else if (event.type === "pointerleave" || event.type === "pointercancel") {
+                        _Emscripten_HandlePointerLeave(data, ptr, event.type === "pointercancel");
+                    } else {
+                        _Emscripten_HandlePointerGeneric(data, ptr);
+                    }
+                } finally {
+                    _SDL_free(ptr);
+                }
+            }
+        }
+
+        // Multiple SDL windows can share one canvas. Use the original target
+        // for removal even if the application replaces it in the document.
+        const shared = Array.from(handlers.values()).find(entry => entry.target === target);
+        const touchAction = shared ? shared.touchAction : target.style.touchAction;
+        handlers.set(data, { target, touchAction, events, handlePointer });
+        target.style.touchAction = "none";
+        for (const type of events) {
+            target.addEventListener(type, handlePointer);
         }
     }, data, data->canvas_id);
 }
@@ -1255,29 +1291,39 @@ static void Emscripten_set_pointer_event_callbacks(SDL_WindowData *data)
 static void Emscripten_unset_pointer_event_callbacks(SDL_WindowData *data)
 {
     MAIN_THREAD_EM_ASM({
-        var target = document.querySelector(UTF8ToString($0));
-        if (target) {
-            target.removeEventListener("pointerenter", target.sdlEventHandlerPointerEnter);
-            target.removeEventListener("pointerleave", target.sdlEventHandlerPointerLeave);
-            target.removeEventListener("pointercancel", target.sdlEventHandlerPointerLeave);
-            target.removeEventListener("pointerdown", target.sdlEventHandlerPointerGeneric);
-            target.removeEventListener("pointermove", target.sdlEventHandlerPointerGeneric);
-            target.removeEventListener("pointerup", target.sdlEventHandlerPointerGeneric);
-            target.style.touchAction = "";  // let mobile devices scroll again as your touch moves across the element.
-            target.sdlEventHandlerPointerEnter = undefined;
-            target.sdlEventHandlerPointerLeave = undefined;
-            target.sdlEventHandlerPointerGeneric = undefined;
+        const SDL3 = Module['SDL3'];
+        const data = SDL3.JSVarToCPtr($0);
+        const handlers = SDL3.pointerHandlers;
+        const entry = handlers && handlers.get(data);
+        if (entry) {
+            handlers.delete(data);
+            for (const type of entry.events) {
+                entry.target.removeEventListener(type, entry.handlePointer);
+            }
+            if (!Array.from(handlers.values()).some(other => other.target === entry.target)) {
+                entry.target.style.touchAction = entry.touchAction;
+            }
         }
-    }, data->canvas_id);
+    }, data);
 }
 
 EMSCRIPTEN_KEEPALIVE void Emscripten_HandleMouseButtonUpGlobal(SDL_VideoDevice *device, const Emscripten_PointerEvent *event)
 {
     SDL_assert(device != NULL);
     SDL_assert(event != NULL);
-    if (event->pointer_type == PTRTYPE_MOUSE) {
-        for (SDL_Window *window = device->windows; window; window = window->next) {
-            Emscripten_HandleMouseButton(window->internal, event);
+    if (event->pointer_type == PTRTYPE_MOUSE && Emscripten_GetMouseButtons()) {
+        SDL_Window *window = SDL_GetMouseFocus();
+        if (!window) {
+            window = device->windows;
+        }
+        if (window && window->internal) {
+            if (!event->buttons) {
+                // Only the last release sends pointerup. Earlier releases
+                // can arrive as pointermove outside the canvas.
+                Emscripten_ReleaseMouseButtons(window->internal, false);
+            } else {
+                Emscripten_HandleMouseButton(window->internal, event);
+            }
         }
     }
 }
@@ -1689,6 +1735,9 @@ void Emscripten_UnregisterEventHandlers(SDL_WindowData *data)
     // !!! FIXME: currently Emscripten doesn't have a Pointer Events functions like emscripten_set_*_callback, but we should use those when they do:
     // !!! FIXME:  https://github.com/emscripten-core/emscripten/issues/7278#issuecomment-2280024621
     Emscripten_unset_pointer_event_callbacks(data);
+    if (mouse_touch_window_id == data->window->id) {
+        mouse_touch_window_id = 0;
+    }
 
     // only works due to having one window
     emscripten_set_wheel_callback(data->canvas_id, NULL, 0, NULL);

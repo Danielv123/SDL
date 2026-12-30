@@ -3018,12 +3018,132 @@ static int SDLCALL video_emscriptenCanvasSize(void *arg)
     MAIN_THREAD_EM_ASM({ document.querySelector("#sdl-test-canvas-size").remove(); });
     return TEST_COMPLETED;
 }
+
+static int SDLCALL video_emscriptenPointerCancel(void *arg)
+{
+    SDL_PropertiesID props;
+    SDL_Window *window;
+
+    if (SDL_strcmp(SDL_GetCurrentVideoDriver(), "emscripten") != 0 || SDL_GetHint(SDL_HINT_EMSCRIPTEN_CANVAS_SELECTOR) ||
+        !MAIN_THREAD_EM_ASM_INT({ return typeof PointerEvent !== "undefined"; })) {
+        return TEST_SKIPPED;
+    }
+    MAIN_THREAD_EM_ASM({
+        var canvas = document.createElement("canvas");
+        canvas.id = "sdl-test-pointer";
+        canvas.style.cssText = "position:fixed;top:0;left:0;visibility:hidden;width:320px;height:200px";
+        document.body.appendChild(canvas);
+    });
+    props = SDL_CreateProperties();
+    SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_EMSCRIPTEN_CANVAS_ID_STRING, "#sdl-test-pointer");
+    window = SDL_CreateWindowWithProperties(props);
+    SDL_DestroyProperties(props);
+
+    if (SDLTest_AssertCheck(window != NULL, "Create a canvas for pointer input")) {
+        const SDL_WindowID id = SDL_GetWindowID(window);
+        for (int eraser = 0; eraser < 2; ++eraser) {
+            SDL_Event event;
+            int count = 0;
+            MAIN_THREAD_EM_ASM({
+                var canvas = document.querySelector("#sdl-test-pointer");
+                function send(type, button, buttons, x, y) {
+                    canvas.dispatchEvent(new PointerEvent(type, {
+                        pointerType: "pen", pointerId: 42, button, buttons, clientX: x, clientY: y
+                    }));
+                }
+                canvas.style.display = "block";
+                send("pointerenter", -1, 0, 10, 15);
+                send("pointerdown", $0 ? 5 : 0, $0 ? 32 : 1, 10, 15);
+                send("pointermove", -1, $0 ? 32 : 1, 80, 60);
+                canvas.style.display = "none";
+                send("pointercancel", -1, 0, 0, 0);
+                send("pointerleave", -1, 0, 0, 0);
+            }, eraser);
+            while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_PEN_DOWN, SDL_EVENT_PEN_UP) == 1) {
+                if (event.ptouch.windowID == id) {
+                    SDLTest_AssertCheck(event.type == (count == 0 ? SDL_EVENT_PEN_DOWN : SDL_EVENT_PEN_UP) &&
+                                        event.ptouch.eraser == eraser, "Preserve the active tip and event order");
+                    if (event.type == SDL_EVENT_PEN_UP) {
+                        SDLTest_AssertCheck(event.ptouch.x == 80.0f && event.ptouch.y == 60.0f,
+                                            "Cancel at the last pen position (%f, %f)", event.ptouch.x, event.ptouch.y);
+                    }
+                    ++count;
+                }
+            }
+            SDLTest_AssertCheck(count == 2, "Each canceled stroke has one down and one up (%d events)", count);
+        }
+
+        // A pen can still be holding an emulated mouse button after the
+        // real one is released. That must not extend mouse capture.
+        MAIN_THREAD_EM_ASM({
+            var canvas = document.querySelector("#sdl-test-pointer");
+            function send(type, device, button, buttons) {
+                canvas.dispatchEvent(new PointerEvent(type, {
+                    pointerType: device, pointerId: device === "pen" ? 42 : 1, button, buttons,
+                    clientX: 10, clientY: 15, bubbles: type === "pointerup"
+                }));
+            }
+            canvas.style.display = "block";
+            send("pointerenter", "pen", -1, 0);
+            send("pointerdown", "pen", 0, 1);
+            send("pointerdown", "mouse", 0, 1);
+            send("pointerup", "mouse", 0, 0);
+            send("pointerup", "pen", 0, 0);
+            send("pointerleave", "pen", -1, 0);
+            send("pointerleave", "mouse", -1, 0);
+        });
+        SDLTest_AssertCheck(!(SDL_GetWindowFlags(window) & SDL_WINDOW_MOUSE_CAPTURE) && !SDL_GetMouseFocus(),
+                            "Release capture and focus after overlapping pen and mouse drags");
+
+        // Releasing the first button outside the canvas need not send
+        // a pointerup until the last button is released.
+        MAIN_THREAD_EM_ASM({
+            var canvas = document.querySelector("#sdl-test-pointer");
+            canvas.dispatchEvent(new PointerEvent("pointerdown", { pointerType: "mouse", button: 0, buttons: 1 }));
+            canvas.dispatchEvent(new PointerEvent("pointermove", { pointerType: "mouse", button: 2, buttons: 3 }));
+            document.dispatchEvent(new PointerEvent("pointerup", { pointerType: "mouse", button: 2, buttons: 0 }));
+        });
+        SDLTest_AssertCheck(!SDL_GetMouseState(NULL, NULL) && !(SDL_GetWindowFlags(window) & SDL_WINDOW_MOUSE_CAPTURE),
+                            "The final off-canvas pointerup releases every mouse button");
+
+        for (int cancel = 0; cancel < 2; ++cancel) {
+            SDL_ShowWindow(window);
+            MAIN_THREAD_EM_ASM({
+                var canvas = document.querySelector("#sdl-test-pointer");
+                canvas.style.display = "block";
+                canvas.dispatchEvent(new PointerEvent("pointerdown", {
+                    pointerType: "mouse", pointerId: 1, button: 0, buttons: 1, clientX: 10, clientY: 15
+                }));
+            });
+            SDLTest_AssertCheck((SDL_GetMouseState(NULL, NULL) & SDL_BUTTON_LMASK) != 0, "Start a mouse drag");
+            SDLTest_AssertCheck(SDL_HideWindow(window) && !SDL_GetMouseFocus(), "Hide the window during the drag");
+            SDL_FlushEvent(SDL_EVENT_MOUSE_BUTTON_UP);
+            SDL_FlushEvent(SDL_EVENT_WINDOW_MOUSE_ENTER);
+            MAIN_THREAD_EM_ASM({
+                document.querySelector("#sdl-test-pointer").dispatchEvent(new PointerEvent($0 ? "pointercancel" : "pointerup", {
+                    pointerType: "mouse", pointerId: 1, button: $0 ? -1 : 0, buttons: 0, bubbles: true
+                }));
+            }, cancel);
+            SDLTest_AssertCheck(!(SDL_GetMouseState(NULL, NULL) & SDL_BUTTON_LMASK) && SDL_HasEvent(SDL_EVENT_MOUSE_BUTTON_UP),
+                                "Release the mouse button on %s", cancel ? "cancel" : "up");
+            SDLTest_AssertCheck(!SDL_GetMouseFocus() && !SDL_HasEvent(SDL_EVENT_WINDOW_MOUSE_ENTER),
+                                "Keep mouse focus off the hidden window");
+        }
+        SDL_DestroyWindow(window);
+    }
+    MAIN_THREAD_EM_ASM({ document.querySelector("#sdl-test-pointer").remove(); });
+    return TEST_COMPLETED;
+}
 #endif
 
 /* ================= Test References ================== */
 
 /* Video test cases */
 #ifdef SDL_PLATFORM_EMSCRIPTEN
+static const SDLTest_TestCaseReference videoTestEmscriptenPointerCancel = {
+    video_emscriptenPointerCancel, "video_emscriptenPointerCancel", "Checks canceled pen and mouse input after hiding a canvas or window", TEST_ENABLED
+};
+
 static const SDLTest_TestCaseReference videoTestEmscriptenCanvasSize = {
     video_emscriptenCanvasSize, "video_emscriptenCanvasSize", "Checks fractional and hidden canvas sizes", TEST_ENABLED
 };
@@ -3151,6 +3271,7 @@ static const SDLTest_TestCaseReference *videoTests[] = {
     &videoTestRaiseWindow,
 #ifdef SDL_PLATFORM_EMSCRIPTEN
     &videoTestEmscriptenCanvasSize,
+    &videoTestEmscriptenPointerCancel,
 #endif
     NULL
 };
