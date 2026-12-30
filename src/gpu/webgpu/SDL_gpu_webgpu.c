@@ -1373,18 +1373,12 @@ static bool WEBGPU_INTERNAL_TextureFormatSupportsStorageAccess(WebGPURenderer *r
         return access != WGPUStorageTextureAccess_ReadWrite || t2;
 
     // always supports write-only & read-only, read-write is not supported
-    case WGPUTextureFormat_R16Unorm:
-    case WGPUTextureFormat_R16Snorm:
     // RG32 technically requires the "core-features-and-limits" feature so we could check for it,
     // but since it's required for the WebGPU backend, we'll pretty safely assume that it's enabled.
     case WGPUTextureFormat_RG32Uint:
     case WGPUTextureFormat_RG32Sint:
     case WGPUTextureFormat_RG32Float:
-    case WGPUTextureFormat_RG16Unorm:
-    case WGPUTextureFormat_RG16Snorm:
     case WGPUTextureFormat_RGBA8Snorm:
-    case WGPUTextureFormat_RGBA16Unorm:
-    case WGPUTextureFormat_RGBA16Snorm:
         return access != WGPUStorageTextureAccess_ReadWrite;
 
     // supports write-only & read-only with t1, read-write with t2
@@ -1397,6 +1391,12 @@ static bool WEBGPU_INTERNAL_TextureFormatSupportsStorageAccess(WebGPURenderer *r
         return (access != WGPUStorageTextureAccess_ReadWrite && t1) || t2;
 
     // supports write-only & read-only wtih t1, read-write is not supported
+    case WGPUTextureFormat_R16Unorm:
+    case WGPUTextureFormat_R16Snorm:
+    case WGPUTextureFormat_RG16Unorm:
+    case WGPUTextureFormat_RG16Snorm:
+    case WGPUTextureFormat_RGBA16Unorm:
+    case WGPUTextureFormat_RGBA16Snorm:
     case WGPUTextureFormat_R8Snorm:
     case WGPUTextureFormat_RG8Uint:
     case WGPUTextureFormat_RG8Sint:
@@ -3481,7 +3481,10 @@ static WebGPUTexture *WEBGPU_INTERNAL_CreateTexture(WebGPURenderer *renderer, co
 
     WGPUTextureDescriptor desc = { 0 };
 
-    if (renderer->debugMode || (createInfo->usage & (SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_WRITE | SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_SIMULTANEOUS_READ_WRITE))) {
+    if (renderer->debugMode || (createInfo->usage & (SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_WRITE |
+                                                     SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_SIMULTANEOUS_READ_WRITE |
+                                                     SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE |
+                                                     SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE))) {
         if (!WEBGPU_SupportsTextureFormat((SDL_GPURenderer *)renderer, createInfo->format, createInfo->type, createInfo->usage)) {
             SDL_SetError("WebGPU does not support this texture format and usage");
             return NULL;
@@ -6646,9 +6649,11 @@ static bool WEBGPU_SupportsTextureFormat(SDL_GPURenderer *driverData, SDL_GPUTex
     if (SDLToWebGPU_TextureFormat[format] == WGPUTextureFormat_Undefined) {
         return false;
     }
-    if ((usage & (SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_WRITE | SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_SIMULTANEOUS_READ_WRITE)) &&
-        !WEBGPU_INTERNAL_TextureFormatSupportsStorageAccess(renderer, SDLToWebGPU_TextureFormat[format], WEBGPU_INTERNAL_GraphicsStorageAccess(usage))) {
-        return false;
+    if (hasReadWriteStorageUsage || (usage & (SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_WRITE | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE))) {
+        const WGPUStorageTextureAccess access = hasReadWriteStorageUsage ? WGPUStorageTextureAccess_ReadWrite : WGPUStorageTextureAccess_WriteOnly;
+        if (!WEBGPU_INTERNAL_TextureFormatSupportsStorageAccess(renderer, SDLToWebGPU_TextureFormat[format], access)) {
+            return false;
+        }
     }
 
     switch (format) {
@@ -6672,20 +6677,26 @@ static bool WEBGPU_SupportsTextureFormat(SDL_GPURenderer *driverData, SDL_GPUTex
     case SDL_GPU_TEXTUREFORMAT_ASTC_12x10_FLOAT:
     case SDL_GPU_TEXTUREFORMAT_ASTC_12x12_FLOAT:
         return false;
-    case SDL_GPU_TEXTUREFORMAT_R16_UNORM:
-    case SDL_GPU_TEXTUREFORMAT_R16G16_UNORM:
-    case SDL_GPU_TEXTUREFORMAT_R16G16B16A16_UNORM:
-    case SDL_GPU_TEXTUREFORMAT_R10G10B10A2_UNORM:
-        return !hasDepthUsage && !hasReadWriteStorageUsage && !hasSamplerUsage && WEBGPU_INTERNAL_IsFeatureEnabled(renderer, WGPUFeatureName_TextureFormatsTier1);
-    case SDL_GPU_TEXTUREFORMAT_R8_UNORM:
-    case SDL_GPU_TEXTUREFORMAT_R8G8_UNORM:
-    case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM:
-    case SDL_GPU_TEXTUREFORMAT_R8_SNORM:
-    case SDL_GPU_TEXTUREFORMAT_R8G8_SNORM:
-    case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_SNORM:
     case SDL_GPU_TEXTUREFORMAT_R16_SNORM:
     case SDL_GPU_TEXTUREFORMAT_R16G16_SNORM:
     case SDL_GPU_TEXTUREFORMAT_R16G16B16A16_SNORM:
+    case SDL_GPU_TEXTUREFORMAT_R16_UNORM:
+    case SDL_GPU_TEXTUREFORMAT_R16G16_UNORM:
+    case SDL_GPU_TEXTUREFORMAT_R16G16B16A16_UNORM:
+        // These formats cannot use the filterable float sampler layout.
+        return !hasDepthUsage && !hasReadWriteStorageUsage && !hasSamplerUsage && WEBGPU_INTERNAL_IsFeatureEnabled(renderer, WGPUFeatureName_TextureFormatsTier1);
+    case SDL_GPU_TEXTUREFORMAT_R10G10B10A2_UNORM:
+        return !hasDepthUsage && !hasReadWriteStorageUsage &&
+               !(hasSamplerUsage && (usage & SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ)) &&
+               (!hasStorageUsage || WEBGPU_INTERNAL_IsFeatureEnabled(renderer, WGPUFeatureName_TextureFormatsTier1));
+    case SDL_GPU_TEXTUREFORMAT_R8_SNORM:
+    case SDL_GPU_TEXTUREFORMAT_R8G8_SNORM:
+    case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_SNORM:
+        return !hasDepthUsage && !hasReadWriteStorageUsage &&
+               (!hasColorTargetUsage || WEBGPU_INTERNAL_IsFeatureEnabled(renderer, WGPUFeatureName_TextureFormatsTier1));
+    case SDL_GPU_TEXTUREFORMAT_R8_UNORM:
+    case SDL_GPU_TEXTUREFORMAT_R8G8_UNORM:
+    case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM:
     case SDL_GPU_TEXTUREFORMAT_R16_FLOAT:
     case SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT:
     case SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT:
@@ -6707,7 +6718,8 @@ static bool WEBGPU_SupportsTextureFormat(SDL_GPURenderer *driverData, SDL_GPUTex
     case SDL_GPU_TEXTUREFORMAT_R32G32_INT:
     case SDL_GPU_TEXTUREFORMAT_R32G32B32A32_UINT:
     case SDL_GPU_TEXTUREFORMAT_R32G32B32A32_INT:
-        return !hasDepthUsage && !hasReadWriteStorageUsage;
+    case SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT:
+        return !hasDepthUsage;
     case SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM:
     case SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB:
         if (hasStorageUsage && !hasReadWriteStorageUsage && WEBGPU_INTERNAL_IsFeatureEnabled(renderer, WGPUFeatureName_BGRA8UnormStorage)) {
@@ -6734,14 +6746,12 @@ static bool WEBGPU_SupportsTextureFormat(SDL_GPURenderer *driverData, SDL_GPUTex
     case SDL_GPU_TEXTUREFORMAT_R32_UINT:
     case SDL_GPU_TEXTUREFORMAT_R32_INT:
         return !hasDepthUsage;
-    case SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT:
-        return !hasDepthUsage && !hasReadWriteStorageUsage;
     case SDL_GPU_TEXTUREFORMAT_R11G11B10_UFLOAT:
         if (hasColorTargetUsage) {
             return WEBGPU_INTERNAL_IsFeatureEnabled(renderer, WGPUFeatureName_RG11B10UfloatRenderable) && !hasDepthUsage && !hasReadWriteStorageUsage;
-        } else {
-            return false;
         }
+        return hasStorageUsage && !hasDepthUsage && !hasReadWriteStorageUsage &&
+               WEBGPU_INTERNAL_IsFeatureEnabled(renderer, WGPUFeatureName_TextureFormatsTier1);
     case SDL_GPU_TEXTUREFORMAT_D16_UNORM:
     case SDL_GPU_TEXTUREFORMAT_D24_UNORM:
     case SDL_GPU_TEXTUREFORMAT_D32_FLOAT:

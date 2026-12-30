@@ -1110,8 +1110,10 @@ typedef enum SDL_GPUTextureFormat
  * within a compute pass. Note that SIMULTANEOUS usage is only supported by a
  * limited number of texture formats.
  *
- * Note that WebGPU does not distinguish between READ | WRITE and SIMULTANEOUS
- * read-write.
+ * On WebGPU, use WGSL `write` for GRAPHICS_STORAGE_WRITE and `read_write`
+ * for GRAPHICS_STORAGE_SIMULTANEOUS_READ_WRITE. For compute, the backend
+ * can use `read_write` for a writable texture when the format supports it.
+ * Check the requested usage with SDL_GPUTextureSupportsFormat().
  *
  * `SDL_GPU_TEXTUREUSAGE_TRANSIENT` indicates that a render target or
  * depth-stencil attachment is only used within a single render pass and does
