@@ -1138,7 +1138,6 @@ typedef struct WebGPUGraphicsPipeline
 
 typedef struct WebGPUComputePipeline
 {
-    // FIXME: This is also never filled in.
     ComputePipelineCommonHeader header;
 
     WGPUComputePipeline pipeline;
@@ -2681,7 +2680,8 @@ static void WEBGPU_INTERNAL_GenerateBindGroupLayoutsForCurrentComputeBinds(WebGP
         };
     }
 
-    for (int i = 0; i < MAX_STORAGE_WRITE_TEXTURES; i++) {
+    // A pass can supply extra writable resources for other pipelines. Buffers follow this pipeline's textures.
+    for (Uint32 i = 0; i < cmdBuf->boundComputePipeline->header.numReadWriteStorageTextures; i++) {
         WebGPUTextureView *textureViewRW = cmdBuf->computeStageBinds.boundReadWriteStorageTextures[i];
 
         if (textureViewRW) {
@@ -2726,7 +2726,7 @@ static void WEBGPU_INTERNAL_GenerateBindGroupLayoutsForCurrentComputeBinds(WebGP
         }
     }
 
-    for (int i = 0; i < MAX_STORAGE_WRITE_BUFFERS; i++) {
+    for (Uint32 i = 0; i < cmdBuf->boundComputePipeline->header.numReadWriteStorageBuffers; i++) {
         WebGPUBuffer *storageBufferRW = cmdBuf->computeStageBinds.boundReadWriteStorageBuffers[i];
 
         if (storageBufferRW) {
@@ -3086,11 +3086,11 @@ static WebGPUBindGroupCacheKey WEBGPU_INTERNAL_GenerateKeyForCurrentBinds(WebGPU
     }
     case WEBGPU_BINDGROUP_COMPUTEREADWRITESTORAGE:
     {
-        for (int i = 0; i < MAX_STORAGE_WRITE_TEXTURES; i++) {
+        for (Uint32 i = 0; i < cmdBuf->boundComputePipeline->header.numReadWriteStorageTextures; i++) {
             result.boundReadWriteStorageTexturesIDs[i] = cmdBuf->computeStageBinds.boundReadWriteStorageTextures[i] ? cmdBuf->computeStageBinds.boundReadWriteStorageTextures[i]->identifier : 0;
         }
 
-        for (int i = 0; i < MAX_STORAGE_WRITE_BUFFERS; i++) {
+        for (Uint32 i = 0; i < cmdBuf->boundComputePipeline->header.numReadWriteStorageBuffers; i++) {
             result.boundReadWriteStorageBuffersIDs[i] = cmdBuf->computeStageBinds.boundReadWriteStorageBuffers[i] ? cmdBuf->computeStageBinds.boundReadWriteStorageBuffers[i]->identifier : 0;
         }
 
@@ -3327,7 +3327,7 @@ static WebGPUBindGroup *WEBGPU_INTERNAL_CreateBindGroup(WebGPUCommandBuffer *cmd
     }
     case WEBGPU_BINDGROUP_COMPUTEREADWRITESTORAGE:
     {
-        for (int i = 0; i < MAX_STORAGE_WRITE_TEXTURES; i++) {
+        for (Uint32 i = 0; i < cmdBuf->boundComputePipeline->header.numReadWriteStorageTextures; i++) {
             WebGPUTextureView *textureBind = cmdBuf->computeStageBinds.boundReadWriteStorageTextures[i];
             if (textureBind == NULL) {
                 continue;
@@ -3338,7 +3338,7 @@ static WebGPUBindGroup *WEBGPU_INTERNAL_CreateBindGroup(WebGPUCommandBuffer *cmd
             offset++;
         }
 
-        for (int i = 0; i < MAX_STORAGE_WRITE_BUFFERS; i++) {
+        for (Uint32 i = 0; i < cmdBuf->boundComputePipeline->header.numReadWriteStorageBuffers; i++) {
             WebGPUBuffer *bufferBind = cmdBuf->computeStageBinds.boundReadWriteStorageBuffers[i];
             if (bufferBind == NULL) {
                 continue;
@@ -4310,7 +4310,18 @@ static void WEBGPU_INTERNAL_EnsureComputePipelineExists(WebGPURenderer *renderer
 static SDL_GPUComputePipeline *WEBGPU_CreateComputePipeline(SDL_GPURenderer *device, const SDL_GPUComputePipelineCreateInfo *createInfo)
 {
     WebGPUComputePipeline *pipeline = NULL;
+    if (createInfo->num_readwrite_storage_textures > MAX_STORAGE_WRITE_TEXTURES ||
+        createInfo->num_readwrite_storage_buffers > MAX_STORAGE_WRITE_BUFFERS) {
+        SDL_SetError("Too many WebGPU compute storage bindings");
+        return NULL;
+    }
     pipeline = SDL_calloc(1, sizeof(*pipeline));
+    if (!pipeline) {
+        return NULL;
+    }
+
+    pipeline->header.numReadWriteStorageTextures = createInfo->num_readwrite_storage_textures;
+    pipeline->header.numReadWriteStorageBuffers = createInfo->num_readwrite_storage_buffers;
 
     // Like with the render pipeline, we can't be sure that the pointers we've been given in createInfo won't be freed before pipeline creation.
     // So, we'll copy their data and hopefully remember to free them when we're done :P
