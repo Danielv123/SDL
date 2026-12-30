@@ -403,6 +403,26 @@ bool Emscripten_VideoInit(SDL_VideoDevice *_this)
 
     Emscripten_RegisterGlobalEventHandlers(_this);
 
+    // Route the Emscripten shell button through SDL for the lifetime of the video driver.
+    MAIN_THREAD_EM_ASM({
+        const saved = Object.getOwnPropertyDescriptor(Module, 'requestFullscreen');
+        if (!saved || saved.configurable) {
+            // Assertion builds install a getter when the SDK method isn't exported.
+            const request = () => _requestFullscreenThroughSDL();
+            Object.defineProperty(Module, 'requestFullscreen', { configurable: true, writable: true, value: request });
+            Module['SDL3'].restoreFullscreen = function() {
+                const current = Object.getOwnPropertyDescriptor(Module, 'requestFullscreen');
+                if (current && current.value === request) {
+                    if (saved) {
+                        Object.defineProperty(Module, 'requestFullscreen', saved);
+                    } else {
+                        delete Module['requestFullscreen'];
+                    }
+                }
+            };
+        }
+    });
+
     // We're done!
     return true;
 }
@@ -416,6 +436,13 @@ static bool Emscripten_SetDisplayMode(SDL_VideoDevice *_this, SDL_VideoDisplay *
 static void Emscripten_VideoQuit(SDL_VideoDevice *_this)
 {
     Emscripten_UnregisterGlobalEventHandlers(_this);
+    MAIN_THREAD_EM_ASM({
+        const SDL3 = Module['SDL3'];
+        if (SDL3 && SDL3.restoreFullscreen) {
+            SDL3.restoreFullscreen();
+            delete SDL3.restoreFullscreen;
+        }
+    });
     Emscripten_QuitMouse();
     Emscripten_UnlistenSystemTheme();
     pumpevents_has_run = false;
@@ -466,9 +493,18 @@ static void Emscripten_PumpEvents(SDL_VideoDevice *_this)
     }
 }
 
-EMSCRIPTEN_KEEPALIVE void requestFullscreenThroughSDL(SDL_Window *window)
+EMSCRIPTEN_KEEPALIVE void requestFullscreenThroughSDL(void)
 {
-    SDL_SetWindowFullscreen(window, true);
+    // The shell button can outlive a window, and a hidden helper can share its canvas.
+    SDL_VideoDevice *device = SDL_GetVideoDevice();
+    if (device) {
+        for (SDL_Window *window = device->windows; window; window = window->next) {
+            if (window->internal && !window->is_destroying && !(window->flags & SDL_WINDOW_HIDDEN)) {
+                SDL_SetWindowFullscreen(window, true);
+                break;
+            }
+        }
+    }
 }
 
 static bool Emscripten_SetWindowFillDocument(SDL_VideoDevice *_this, SDL_Window *window, bool fill)
@@ -636,13 +672,6 @@ static bool Emscripten_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window, 
 
     Emscripten_RegisterEventHandlers(wdata);
 
-    // Make the emscripten "fullscreen" button go through SDL.
-    MAIN_THREAD_EM_ASM({
-        Module['requestFullscreen'] = function(lockPointer, resizeCanvas) {
-            _requestFullscreenThroughSDL($0);
-        };
-    }, window);
-
     // Ensure various things are added to the window's properties
     SDL_SetStringProperty(window->props, SDL_PROP_WINDOW_EMSCRIPTEN_CANVAS_ID_STRING, wdata->canvas_id);
     SDL_SetStringProperty(window->props, SDL_PROP_WINDOW_EMSCRIPTEN_KEYBOARD_ELEMENT_STRING, wdata->keyboard_element);
@@ -712,11 +741,6 @@ static void Emscripten_DestroyWindow(SDL_VideoDevice *_this, SDL_Window *window)
         SDL_free(window->internal);
         window->internal = NULL;
     }
-
-    MAIN_THREAD_EM_ASM({
-        // just ignore clicks on the fullscreen button while there's no SDL window.
-        Module['requestFullscreen'] = function(lockPointer, resizeCanvas) {};
-    });
 }
 
 static SDL_FullscreenResult Emscripten_SetWindowFullscreen(SDL_VideoDevice *_this, SDL_Window *window, SDL_VideoDisplay *display, SDL_FullscreenOp fullscreen)

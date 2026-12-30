@@ -624,6 +624,10 @@ static EM_BOOL Emscripten_HandleFullscreenChangeGlobal(int eventType, const Emsc
     SDL_VideoDevice *device = userData;
     SDL_Window *window = NULL;
     for (window = device->windows; window != NULL; window = window->next) {
+        if (!window->internal || ((window->flags & SDL_WINDOW_HIDDEN) &&
+            !(window->flags & SDL_WINDOW_FULLSCREEN) && !window->internal->fullscreen_change_in_progress)) {
+            continue;
+        }
         const char *canvas_id = window->internal->canvas_id;
         if (*canvas_id == '#') {
             canvas_id++;
