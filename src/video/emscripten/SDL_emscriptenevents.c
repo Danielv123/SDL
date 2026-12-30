@@ -582,27 +582,31 @@ static void SDLCALL Emscripten_OrientationsHintChanged(void *userdata, const cha
     }
 }
 
-static EM_BOOL Emscripten_HandleFullscreenChange(int eventType, const EmscriptenFullscreenChangeEvent *fullscreenChangeEvent, void *userData)
+static void Emscripten_HandleFullscreenChange(SDL_WindowData *window_data, bool fullscreen)
 {
-    SDL_WindowData *window_data = userData;
+    window_data->fullscreen_change_in_progress = FULLSCREEN_IDLE;
+    window_data->fullscreen_on_parent = false;
 
-    window_data->fullscreen_change_in_progress = false;
-
-    if (fullscreenChangeEvent->isFullscreen) {
+    if (fullscreen) {
         SDL_SendWindowEvent(window_data->window, SDL_EVENT_WINDOW_ENTER_FULLSCREEN, 0, 0);
-        window_data->fullscreen_mode_flags = 0;
     } else {
         SDL_SendWindowEvent(window_data->window, SDL_EVENT_WINDOW_LEAVE_FULLSCREEN, 0, 0);
     }
 
-    SDL_UpdateFullscreenMode(window_data->window, fullscreenChangeEvent->isFullscreen, false);
+    SDL_UpdateFullscreenMode(window_data->window, fullscreen, false);
+    if (fullscreen && !window_data->owns_canvas && !(window_data->window->flags & SDL_WINDOW_HIDDEN)) {
+        // Another window may have been shown while the browser waited for a gesture.
+        Emscripten_ActivateCanvas(SDL_GetVideoDevice(), window_data->window);
+    } else {
+        Emscripten_UpdateCanvasSize(window_data, NULL);
+    }
 
     // if there was a fullscreen change request while we were still animating over to the new state, fire it now that we're officially idle again.
     bool settled = true;
     if (window_data->queued_fullscreen_request != -1) {  // -1==nothing pending.
         const bool want_fullscreen = (window_data->queued_fullscreen_request != 0);
         window_data->queued_fullscreen_request = -1;
-        if (want_fullscreen != fullscreenChangeEvent->isFullscreen) {  // if we aren't already there...
+        if (want_fullscreen != fullscreen) {  // if we aren't already there...
             SDL_SetWindowFullscreen(window_data->window, want_fullscreen);
             settled = false;
         }
@@ -610,120 +614,180 @@ static EM_BOOL Emscripten_HandleFullscreenChange(int eventType, const Emscripten
 
     if (settled) {   // not changing fullscreen mode again right now? Set up orientation locks.
         Emscripten_UnlockOrientation();
-        if (fullscreenChangeEvent->isFullscreen) {
+        if (fullscreen) {
             Emscripten_LockOrientation();
         }
-
     }
-
-    return 0;
 }
 
 static EM_BOOL Emscripten_HandleFullscreenChangeGlobal(int eventType, const EmscriptenFullscreenChangeEvent *fullscreenChangeEvent, void *userData)
 {
     SDL_VideoDevice *device = userData;
+    SDL_WindowData *target = NULL;
+    bool enter = false;
     SDL_Window *window = NULL;
     for (window = device->windows; window != NULL; window = window->next) {
+        if (!window->internal || ((window->flags & SDL_WINDOW_HIDDEN) &&
+            !(window->flags & SDL_WINDOW_FULLSCREEN) && !window->internal->fullscreen_change_in_progress)) {
+            continue;
+        }
         const char *canvas_id = window->internal->canvas_id;
-        if (*canvas_id == '#') {
-            canvas_id++;
+        SDL_WindowData *data = window->internal;
+        // A page can leave fullscreen without any SDL window being
+        // fullscreen. Probe its normal layout once, on the next pump.
+        if (!fullscreenChangeEvent->isFullscreen && data->size_state == CANVAS_FULLSCREEN_CSS) {
+            data->size_state = CANVAS_WAITING_FOR_LAYOUT;
         }
-        if (SDL_strcmp(fullscreenChangeEvent->id, canvas_id) == 0) {
-            break;  // this is the window.
+        // Showing a window can request an exit from a fullscreen page
+        // before the window itself has ever been fullscreen.
+        const bool was_fullscreen = (window->flags & SDL_WINDOW_FULLSCREEN) || data->fullscreen_change_in_progress == FULLSCREEN_LEAVING;
+        if (!data->owns_canvas && !data->fullscreen_change_in_progress && !was_fullscreen) {
+            continue;
+        }
+
+        // A selector need not be an ID, and the SDK can truncate a long ID.
+        // Match the active element and keep the event ID for queued changes.
+        const int change = MAIN_THREAD_EM_ASM_INT({
+            const canvas = document.querySelector(UTF8ToString($0));
+            if (!canvas) {
+                return 0;
+            }
+            const id = UTF8ToString($1);
+            if (!$2) {
+                return $3 || (id && canvas.id === id) ? -1 : 0;
+            }
+            const active = document.fullscreenElement || document.webkitFullscreenElement;
+            if (canvas === active || (id && canvas.id === id)) {
+                return 1;
+            }
+            // A page can put a parent in fullscreen without making
+            // the canvas itself fullscreen. Its CSS may still change.
+            // A worker can receive this after SDL accepted the parent.
+            if ((!$3 || $4) && active && active.contains(canvas)) {
+                return 2;
+            }
+            // Leaving a nested fullscreen canvas can reveal a fullscreen
+            // element underneath it without exiting browser fullscreen.
+            return $3 && document.fullscreenElement && !canvas.matches(":fullscreen") ? -1 : 0;
+        }, canvas_id, fullscreenChangeEvent->id, (int)fullscreenChangeEvent->isFullscreen, (int)was_fullscreen, (int)data->fullscreen_on_parent);
+        if (change == 2 || (!change && !fullscreenChangeEvent->isFullscreen)) {
+            // Chromium need not send a resize when the page toggles
+            // fullscreen. Refresh layout without changing SDL's flags.
+            if (data->owns_canvas && ((window->flags & SDL_WINDOW_RESIZABLE) || data->fullscreen_on_parent)) {
+                data->fullscreen_on_parent = (change == 2);
+                data->fullscreen_size_pending = true;
+            }
+            continue;
+        }
+        if (change && (!target || data->fullscreen_change_in_progress)) {
+            // Prefer the requester over a visible peer sharing the canvas.
+            target = data;
+            enter = change > 0;
+            if (data->fullscreen_change_in_progress) {
+                break;
+            }
+        } else if (change < 0 && data->owns_canvas) {
+            // A hidden fullscreen peer can leave a different window in charge of the canvas.
+            data->fullscreen_size_pending = true;
         }
     }
-
-    if (window) {
-        return Emscripten_HandleFullscreenChange(eventType, fullscreenChangeEvent, window->internal);
+    if (target) {
+        if (!enter && fullscreenChangeEvent->isFullscreen && !target->external_size) {
+            // A parent revealed by a nested exit may have its own CSS.
+            target->size_state = CANVAS_WAITING_FOR_LAYOUT;
+        }
+        Emscripten_HandleFullscreenChange(target, enter);
     }
-
     return EM_FALSE;
 }
 
-static EM_BOOL Emscripten_HandleResize(int eventType, const EmscriptenUiEvent *uiEvent, void *userData)
+void Emscripten_UpdateCanvasSize(SDL_WindowData *data, const EmscriptenUiEvent *uiEvent)
 {
-    SDL_WindowData *window_data = userData;
+    SDL_Window *window = data->window;
+    const bool fill_document = (Emscripten_fill_document_window == window);
+    const bool fullscreen = (window->flags & SDL_WINDOW_FULLSCREEN) || data->fullscreen_on_parent;
+    const bool resizable = (window->flags & SDL_WINDOW_RESIZABLE) != 0;
+    double ratio, w, h;
 
-    bool force = false;
-
-    // update pixel ratio
-    if (window_data->window->flags & SDL_WINDOW_HIGH_PIXEL_DENSITY) {
-        if (window_data->pixel_ratio != emscripten_get_device_pixel_ratio()) {
-            window_data->pixel_ratio = emscripten_get_device_pixel_ratio();
-            force = true;
+    if (!data->owns_canvas) {
+        return;
+    }
+    ratio = (window->flags & SDL_WINDOW_HIGH_PIXEL_DENSITY) ? emscripten_get_device_pixel_ratio() : 1.0;
+    if (fullscreen && !data->fullscreen_on_parent) {
+        if (!Emscripten_GetCanvasCSSSize(data, &w, &h)) {
+            return;
         }
+    } else if (fill_document) {
+        // Follow the viewport even if the page makes a parent fullscreen.
+        w = uiEvent ? uiEvent->windowInnerWidth : MAIN_THREAD_EM_ASM_INT({ return window.innerWidth; });
+        h = uiEvent ? uiEvent->windowInnerHeight : MAIN_THREAD_EM_ASM_INT({ return window.innerHeight; });
+    } else if (resizable || data->fullscreen_on_parent || data->size_state != CANVAS_SIZE_KNOWN) {
+        // A media query can add or remove CSS sizing. Never scale the
+        // previous backing dimensions as if they were new CSS pixels.
+        if (data->size_state == CANVAS_WAITING_FOR_LAYOUT &&
+            (emscripten_get_element_css_size(data->canvas_id, &w, &h) != EMSCRIPTEN_RESULT_SUCCESS || w < 0.5 || h < 0.5)) {
+            return;
+        }
+        if (!Emscripten_DetectCanvasSize(data, &w, &h)) {
+            return;
+        }
+    } else {
+        // Fixed-size windows can still move between displays with different densities.
+        if (uiEvent && ratio == data->pixel_ratio) {
+            return;
+        }
+        w = data->non_fill_document_width;
+        h = data->non_fill_document_height;
     }
 
-    const bool fill_document = (Emscripten_fill_document_window == window_data->window);
-    const bool fullscreen = (window_data->window->flags & SDL_WINDOW_FULLSCREEN) != 0;  // fullscreen windows can resize on Emscripten, and the canvas should fill it.
-    const bool resizable = (window_data->window->flags & SDL_WINDOW_RESIZABLE) != 0;
-    if (fill_document || fullscreen || resizable) {
-        double w, h;
-        if (fill_document || fullscreen) {
-            w = (double) uiEvent->windowInnerWidth;
-            h = (double) uiEvent->windowInnerHeight;
-        } else {
-            SDL_assert(window_data->window->flags & SDL_WINDOW_RESIZABLE);
-            w = window_data->window->w;
-            h = window_data->window->h;
-            // this will only work if the canvas size is set through css
-            if (window_data->external_size) {
-                emscripten_get_element_css_size(window_data->canvas_id, &w, &h);
-            }
-        }
-
-        emscripten_set_canvas_element_size(window_data->canvas_id, SDL_lroundf(w * window_data->pixel_ratio), SDL_lroundf(h * window_data->pixel_ratio));
-
-        // set_canvas_size unsets this
-        if (!window_data->external_size && window_data->pixel_ratio != 1.0f) {
-            emscripten_set_element_css_size(window_data->canvas_id, w, h);
-        }
-
-        if (force) {
-            // force the event to trigger, so pixel ratio changes can be handled
-            window_data->window->w = 0;
-            window_data->window->h = 0;
-        }
-
-        SDL_SendWindowEvent(window_data->window, SDL_EVENT_WINDOW_RESIZED, SDL_lroundf(w), SDL_lroundf(h));
+    // Keep the last usable size while the page hides or collapses the canvas.
+    if (w >= 0.5 && h >= 0.5) {
+        data->pixel_ratio = ratio;
+        Emscripten_SetCanvasSize(data, w, h);
+        SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_RESIZED, (int)SDL_lround(w), (int)SDL_lround(h));
     }
-
-    return 0;
 }
 
 static EM_BOOL Emscripten_HandleResizeGlobal(int eventType, const EmscriptenUiEvent *uiEvent, void *userData)
 {
     SDL_VideoDevice *device = userData;
-    bool prevent_default = false;
-    SDL_Window *window;
-
-    for (window = device->windows; window; window = window->next) {
-        prevent_default |= Emscripten_HandleResize(eventType, uiEvent, window->internal);
+    for (SDL_Window *window = device->windows; window; window = window->next) {
+        if (window->internal && !(window->flags & SDL_WINDOW_HIDDEN)) {
+            Emscripten_UpdateCanvasSize(window->internal, uiEvent);
+        }
     }
 
-    return prevent_default;
+    return EM_FALSE;
 }
 
-EM_BOOL
-Emscripten_HandleCanvasResize(int eventType, const void *reserved, void *userData)
+static EM_BOOL Emscripten_HandleVisibilityChangeGlobal(int eventType, const EmscriptenVisibilityChangeEvent *visEvent, void *userData)
 {
-    // this is used during fullscreen changes
-    SDL_WindowData *window_data = userData;
+    SDL_VideoDevice *device = userData;
 
-    if (window_data->fullscreen_resize) {
-        double css_w, css_h;
-        emscripten_get_element_css_size(window_data->canvas_id, &css_w, &css_h);
-        SDL_SendWindowEvent(window_data->window, SDL_EVENT_WINDOW_RESIZED, SDL_lroundf(css_w), SDL_lroundf(css_h));
+    // A tab switch must not show an application-hidden window sharing the canvas.
+    for (SDL_Window *window = device->windows, *next; window; window = next) {
+        SDL_WindowData *data = window->internal;
+        next = window->next;
+        if (!data || window->is_destroying) {
+            continue;
+        }
+        if (visEvent->hidden) {
+            if (!(window->flags & SDL_WINDOW_HIDDEN)) {
+                data->hidden_by_document = true;
+                SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_HIDDEN, 0, 0);
+            }
+        } else if (data->hidden_by_document) {
+            const SDL_WindowID id = window->id;
+            data->hidden_by_document = false;
+            if (data->owns_canvas) {
+                Emscripten_ActivateCanvas(device, window);
+            }
+            if (SDL_GetWindowFromID(id) == window) {
+                SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_SHOWN, 0, 0);
+            }
+        }
     }
-
-    return 0;
-}
-
-static EM_BOOL Emscripten_HandleVisibilityChange(int eventType, const EmscriptenVisibilityChangeEvent *visEvent, void *userData)
-{
-    SDL_WindowData *window_data = userData;
-    SDL_SendWindowEvent(window_data->window, visEvent->hidden ? SDL_EVENT_WINDOW_HIDDEN : SDL_EVENT_WINDOW_SHOWN, 0, 0);
-    return 0;
+    return EM_FALSE;
 }
 
 static const char *Emscripten_HandleBeforeUnload(int eventType, const void *reserved, void *userData)
@@ -762,7 +826,9 @@ static EM_BOOL Emscripten_HandleOrientationChange(int eventType, const Emscripte
     uiEvent.windowOuterHeight = MAIN_THREAD_EM_ASM_INT( { return window.outerHeight; } );
     uiEvent.scrollTop = MAIN_THREAD_EM_ASM_INT( { return window.pageXOffset; } );
     uiEvent.scrollLeft = MAIN_THREAD_EM_ASM_INT( { return window.pageYOffset; } );
-    Emscripten_HandleResize(EMSCRIPTEN_EVENT_RESIZE, &uiEvent, userData);
+    if (!(window_data->window->flags & SDL_WINDOW_HIDDEN)) {
+        Emscripten_UpdateCanvasSize(window_data, &uiEvent);
+    }
 
     return 0;
 }
@@ -1520,6 +1586,7 @@ void Emscripten_RegisterGlobalEventHandlers(SDL_VideoDevice *device)
     SDL_AddHintCallback(SDL_HINT_ORIENTATIONS, Emscripten_OrientationsHintChanged, NULL);
 
     emscripten_set_resize_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, device, 0, Emscripten_HandleResizeGlobal);
+    emscripten_set_visibilitychange_callback(device, 0, Emscripten_HandleVisibilityChangeGlobal);
 }
 
 void Emscripten_UnregisterGlobalEventHandlers(SDL_VideoDevice *device)
@@ -1536,6 +1603,7 @@ void Emscripten_UnregisterGlobalEventHandlers(SDL_VideoDevice *device)
     SDL_RemoveHintCallback(SDL_HINT_ORIENTATIONS, Emscripten_OrientationsHintChanged, NULL);
 
     emscripten_set_resize_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, NULL, 0, NULL);
+    emscripten_set_visibilitychange_callback(NULL, 0, NULL);
 }
 
 EMSCRIPTEN_KEEPALIVE void Emscripten_HandleLockKeysCheck(SDL_WindowData *window_data, EM_BOOL capslock, EM_BOOL numlock, EM_BOOL scrolllock)
@@ -1601,8 +1669,6 @@ void Emscripten_RegisterEventHandlers(SDL_WindowData *data)
         emscripten_set_keypress_callback(keyElement, data, 0, Emscripten_HandleKeyPress);
     }
 
-    emscripten_set_visibilitychange_callback(data, 0, Emscripten_HandleVisibilityChange);
-
     emscripten_set_beforeunload_callback(data, Emscripten_HandleBeforeUnload);
 
     // !!! FIXME: currently Emscripten doesn't have a Pointer Events functions like emscripten_set_*_callback, but we should use those when they do:
@@ -1638,8 +1704,6 @@ void Emscripten_UnregisterEventHandlers(SDL_WindowData *data)
             document.removeEventListener("keydown", document.sdlEventHandlerLockKeysCheck);
         });
     }
-
-    emscripten_set_visibilitychange_callback(NULL, 0, NULL);
 
     emscripten_set_beforeunload_callback(NULL, NULL);
 }
