@@ -4600,12 +4600,11 @@ SDL_NODISCARD extern SDL_DECLSPEC SDL_GPUShader * SDLCALL SDL_CreateGPUShader(
  * [WebGPU spec](https://www.w3.org/TR/WGSL/#alignment-and-size)
  * for more.
  *
- * Also note that WebGPU does not support vertex-stage writes. This is a
- * limitation of WebGPU.
- *
- * Also also note that R/W storage textures can't have any other usages than
- * `SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_***`. This is a limitation of
- * WebGPU.
+ * WebGPU does not support vertex-stage writes. For a fragment storage
+ * texture, declare `write` access in WGSL when using
+ * `SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_WRITE`. Use `read_write` with
+ * `SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_SIMULTANEOUS_READ_WRITE` and
+ * check format support with SDL_GPUTextureSupportsFormat().
  *
  * **Example**
  *
