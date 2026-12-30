@@ -126,7 +126,7 @@ static bool EMSCRIPTENCAMERA_OpenDevice(SDL_Camera *device, SDL_CameraSpec *spec
     MAIN_THREAD_EM_ASM({
         // Since we can't get actual specs until we make a move that prompts the user for
         // permission, we don't list any specs for the device and wrangle it during device open.
-        const device = $0;
+        const device = Module['SDL3'].JSVarToCPtr($0);
         const w = $1;
         const h = $2;
         const framerate_numerator = $3;
