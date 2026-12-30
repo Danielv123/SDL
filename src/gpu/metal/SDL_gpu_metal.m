@@ -9339,6 +9339,15 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
         result->AddMetalDrawablePresentCallback = METAL_AddMetalDrawablePresentCallback;
         result->driverData = (SDL_GPURenderer *)renderer;
         result->shader_formats = SDL_GPU_SHADERFORMAT_MSL | SDL_GPU_SHADERFORMAT_METALLIB;
+
+        // Metal encodes visibility results directly at the requested byte offset.
+        // Apple family 7 expanded the addressable range from 64 KiB to 256 KiB.
+        result->max_occlusion_query_offset = 64 * 1024 - sizeof(Uint64);
+        if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
+            if ([device supportsFamily:MTLGPUFamilyApple7]) {
+                result->max_occlusion_query_offset = 256 * 1024 - sizeof(Uint64);
+            }
+        }
         renderer->sdlGPUDevice = result;
 
         return result;

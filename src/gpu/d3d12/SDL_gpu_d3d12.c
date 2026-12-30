@@ -1275,7 +1275,6 @@ struct D3D12CommandBuffer
     SDL_GPUBuffer *occlusionBuffer; // optionally set by BeginRenderPass
     Uint32 occlusionQueryOffsets[MAX_OCCLUSION_QUERIES_PER_PASS];
     D3D12_QUERY_TYPE occlusionQueryTypes[MAX_OCCLUSION_QUERIES_PER_PASS];
-    Uint32 occlusionQueryIndices[MAX_OCCLUSION_QUERIES_PER_PASS];
     Uint32 occlusionQueryCount;
 
     ID3D12QueryHeap *timestampQueryHeap;
@@ -7317,21 +7316,19 @@ static void D3D12_BeginOcclusionQuery(
     SDL_GPUOcclusionQueryType type,
     Uint32 offset)
 {
-    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer*)commandBuffer;
+    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    const Uint32 index = d3d12CommandBuffer->occlusionQueryCount;
 
-    if (d3d12CommandBuffer->occlusionQueryHeap) {
+    if (d3d12CommandBuffer->occlusionBuffer != NULL && index < MAX_OCCLUSION_QUERIES_PER_PASS) {
         D3D12_QUERY_TYPE queryType = type == SDL_GPU_OCCLUSION_QUERY_PRECISE ? D3D12_QUERY_TYPE_OCCLUSION : D3D12_QUERY_TYPE_BINARY_OCCLUSION;
-        d3d12CommandBuffer->occlusionQueryOffsets[offset / 8] = offset;
-        d3d12CommandBuffer->occlusionQueryTypes[offset / 8] = queryType;
-
-        d3d12CommandBuffer->occlusionQueryIndices[d3d12CommandBuffer->occlusionQueryCount] = offset / 8;
-        d3d12CommandBuffer->occlusionQueryCount += 1;
+        d3d12CommandBuffer->occlusionQueryOffsets[index] = offset;
+        d3d12CommandBuffer->occlusionQueryTypes[index] = queryType;
 
         ID3D12GraphicsCommandList_BeginQuery(
             d3d12CommandBuffer->graphicsCommandList,
             d3d12CommandBuffer->occlusionQueryHeap,
             queryType,
-            offset / 8);
+            index);
     }
 }
 
@@ -7339,14 +7336,17 @@ static void D3D12_EndOcclusionQuery(
     SDL_GPUCommandBuffer *commandBuffer,
     Uint32 offset)
 {
-    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer*)commandBuffer;
+    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    const Uint32 index = d3d12CommandBuffer->occlusionQueryCount;
 
-    if (d3d12CommandBuffer->occlusionQueryHeap) {
+    if (d3d12CommandBuffer->occlusionBuffer != NULL && index < MAX_OCCLUSION_QUERIES_PER_PASS) {
+        SDL_assert(d3d12CommandBuffer->occlusionQueryOffsets[index] == offset);
         ID3D12GraphicsCommandList_EndQuery(
             d3d12CommandBuffer->graphicsCommandList,
             d3d12CommandBuffer->occlusionQueryHeap,
-            d3d12CommandBuffer->occlusionQueryTypes[offset / 8],
-            offset / 8);
+            d3d12CommandBuffer->occlusionQueryTypes[index],
+            index);
+        d3d12CommandBuffer->occlusionQueryCount += 1;
     }
 }
 
@@ -7524,16 +7524,14 @@ static void D3D12_EndRenderPass(
             D3D12_RESOURCE_STATE_COPY_DEST);
 
         for (i = 0; i < d3d12CommandBuffer->occlusionQueryCount; i += 1) {
-            Uint32 index = d3d12CommandBuffer->occlusionQueryIndices[i];
-
             ID3D12GraphicsCommandList_ResolveQueryData(
                 d3d12CommandBuffer->graphicsCommandList,
                 d3d12CommandBuffer->occlusionQueryHeap,
-                d3d12CommandBuffer->occlusionQueryTypes[index],
-                index,
+                d3d12CommandBuffer->occlusionQueryTypes[i],
+                i,
                 1,
                 occlusionBuffer->handle,
-                d3d12CommandBuffer->occlusionQueryOffsets[index]);
+                d3d12CommandBuffer->occlusionQueryOffsets[i]);
         }
 
         D3D12_INTERNAL_BufferTransitionToDefaultUsage(

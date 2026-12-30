@@ -6046,6 +6046,12 @@ extern SDL_DECLSPEC void SDLCALL SDL_DrawGPUIndexedPrimitivesIndirectCount(
 /**
  * Begins an occlusion query during a render pass.
  *
+ * A render pass can record up to 128 occlusion queries. Only one query
+ * can be active at a time. End it before starting another query or ending
+ * the pass. Each result needs 8 bytes in the pass's occlusion buffer.
+ * On Metal, place results in the first 64 KiB of the buffer, or the
+ * first 256 KiB on Apple GPU family 7 and newer.
+ *
  * Note that occlusion queries should be considered a legacy feature. There
  * are often much more performant ways to accomplish the task of an occlusion
  * query, particularly with compute passes.

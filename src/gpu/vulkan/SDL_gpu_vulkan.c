@@ -11001,20 +11001,14 @@ static void VULKAN_BeginOcclusionQuery(
 {
     VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
     VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
+    const Uint32 queryIndex = vulkanCommandBuffer->occlusionQueryCount;
+    (void)offset;
 
-    if (vulkanCommandBuffer->occlusionBuffer != NULL) {
-        if (vulkanCommandBuffer->occlusionQueryCount >= SDL_arraysize(vulkanCommandBuffer->occlusionQueryOffsets)) {
-            // FIXME: Need to make this dynamic
-            SDL_assert_release(!"Too many occlusion queries in this render pass");
-            return;
-        }
-        vulkanCommandBuffer->occlusionQueryOffsets[vulkanCommandBuffer->occlusionQueryCount] = offset;
-        vulkanCommandBuffer->occlusionQueryCount += 1;
-
+    if (vulkanCommandBuffer->occlusionBuffer && queryIndex < SDL_arraysize(vulkanCommandBuffer->occlusionQueryOffsets)) {
         renderer->vkCmdBeginQuery(
             vulkanCommandBuffer->commandBuffer,
             vulkanCommandBuffer->occlusionQueryPool,
-            offset / 8,
+            queryIndex,
             type == SDL_GPU_OCCLUSION_QUERY_PRECISE ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
     }
 }
@@ -11025,12 +11019,15 @@ static void VULKAN_EndOcclusionQuery(
 {
     VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
     VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
+    const Uint32 queryIndex = vulkanCommandBuffer->occlusionQueryCount;
 
-    if (vulkanCommandBuffer->occlusionBuffer != NULL) {
+    if (vulkanCommandBuffer->occlusionBuffer && queryIndex < SDL_arraysize(vulkanCommandBuffer->occlusionQueryOffsets)) {
         renderer->vkCmdEndQuery(
             vulkanCommandBuffer->commandBuffer,
             vulkanCommandBuffer->occlusionQueryPool,
-            offset / 8);
+            queryIndex);
+        vulkanCommandBuffer->occlusionQueryOffsets[queryIndex] = offset;
+        vulkanCommandBuffer->occlusionQueryCount += 1;
     }
 }
 
@@ -11078,13 +11075,26 @@ static void VULKAN_EndRenderPass(
             VULKAN_BUFFER_USAGE_MODE_COPY_DESTINATION);
 
         for (i = 0; i < vulkanCommandBuffer->occlusionQueryCount; i += 1) {
+            const Uint32 offset = vulkanCommandBuffer->occlusionQueryOffsets[i];
+            Uint32 j;
+
+            // Only resolve the last query at each offset to avoid overlapping transfer writes.
+            for (j = i + 1; j < vulkanCommandBuffer->occlusionQueryCount; j += 1) {
+                if (vulkanCommandBuffer->occlusionQueryOffsets[j] == offset) {
+                    break;
+                }
+            }
+            if (j < vulkanCommandBuffer->occlusionQueryCount) {
+                continue;
+            }
+
             renderer->vkCmdCopyQueryPoolResults(
                 vulkanCommandBuffer->commandBuffer,
                 vulkanCommandBuffer->occlusionQueryPool,
-                vulkanCommandBuffer->occlusionQueryOffsets[i] / 8,
+                i,
                 1,
                 occlusionBuffer->buffer,
-                vulkanCommandBuffer->occlusionQueryOffsets[i],
+                offset,
                 8,
                 VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
         }

@@ -4191,7 +4191,7 @@ void SDL_BeginGPUOcclusionQuery(
         return;
     }
     if (offset % sizeof(Uint64) || offset > pass->occlusion_buffer_size - sizeof(Uint64) ||
-        offset / sizeof(Uint64) >= MAX_OCCLUSION_QUERIES_PER_PASS) {
+        (RENDERPASS_DEVICE->max_occlusion_query_offset && offset > RENDERPASS_DEVICE->max_occlusion_query_offset)) {
         SDL_InvalidParamError("offset");
         return;
     }

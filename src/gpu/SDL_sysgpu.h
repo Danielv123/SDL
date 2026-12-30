@@ -1597,6 +1597,7 @@ struct SDL_GPUDevice
     bool supports_draw_indirect_count;
     bool supports_timestamp_queries;
     bool supports_standalone_timestamps;
+    Uint32 max_occlusion_query_offset; // Zero if only the bound buffer limits the offset.
     Uint32 max_multiview_views;
     bool supports_multiview_msaa;
     Uint32 max_viewports;

@@ -388,20 +388,20 @@ static bool TestOcclusionQueries(bool debug)
     SDL_BeginGPUOcclusionQuery(pass, SDL_GPU_OCCLUSION_QUERY_BINARY, 4);
     SDL_BeginGPUOcclusionQuery(pass, SDL_GPU_OCCLUSION_QUERY_BINARY, 2048);
     SDL_BeginGPUOcclusionQuery(pass, SDL_GPU_OCCLUSION_QUERY_BINARY, 0xfffffff8u);
-    SDL_BeginGPUOcclusionQuery(pass, SDL_GPU_OCCLUSION_QUERY_BINARY, 1024);
     SDL_EndGPUOcclusionQuery(pass, SDL_MAX_UINT32);
     CHECK(!command.queryBegins && !command.queryEnds);
 
-    SDL_BeginGPUOcclusionQuery(pass, SDL_GPU_OCCLUSION_QUERY_PRECISE, 1016);
+    SDL_BeginGPUOcclusionQuery(pass, SDL_GPU_OCCLUSION_QUERY_PRECISE, 2040);
     SDL_BeginGPUOcclusionQuery(pass, SDL_GPU_OCCLUSION_QUERY_BINARY, 0);
     SDL_EndGPUOcclusionQuery(pass, 0);
     SDL_EndGPURenderPass(pass);
     CHECK(command.renderEnds == 1 && !command.queryEnds);
-    CHECK(command.queryBegins == 1 && command.queryOffset == 1016);
-    SDL_EndGPUOcclusionQuery(pass, 1016);
-    CHECK(command.queryEnds == 1 && command.queryOffset == 1016);
+    CHECK(command.queryBegins == 1 && command.queryOffset == 2040);
+    SDL_EndGPUOcclusionQuery(pass, 2040);
+    CHECK(command.queryEnds == 1 && command.queryOffset == 2040);
     for (Uint32 i = 1; i < MAX_OCCLUSION_QUERIES_PER_PASS; ++i) {
-        const Uint32 offset = (MAX_OCCLUSION_QUERIES_PER_PASS - 1 - i) * 8;
+        // Reuse the last slot, then write sparse offsets in descending order.
+        const Uint32 offset = (i == 1) ? 2040 : (MAX_OCCLUSION_QUERIES_PER_PASS - i) * 16;
         SDL_BeginGPUOcclusionQuery(pass, SDL_GPU_OCCLUSION_QUERY_BINARY, offset);
         SDL_EndGPUOcclusionQuery(pass, offset);
     }
@@ -416,6 +416,22 @@ static bool TestOcclusionQueries(bool debug)
     SDL_EndGPUOcclusionQuery(pass, 8);
     SDL_EndGPURenderPass(pass);
     CHECK(command.queryEnds == MAX_OCCLUSION_QUERIES_PER_PASS + 1 && command.renderEnds == 3);
+
+    // A driver can have a smaller addressable range than the query buffer.
+    query.size = 512 * 1024;
+    for (Uint32 limit = 64 * 1024; limit <= 256 * 1024; limit *= 4) {
+        const Uint32 begins = command.queryBegins;
+        device.max_occlusion_query_offset = limit - 8;
+        pass = SDL_BeginGPURenderPass2(cb, &info);
+        CHECK(pass);
+        SDL_BeginGPUOcclusionQuery(pass, SDL_GPU_OCCLUSION_QUERY_BINARY, limit);
+        CHECK(command.queryBegins == begins);
+        SDL_BeginGPUOcclusionQuery(pass, SDL_GPU_OCCLUSION_QUERY_BINARY, limit - 8);
+        CHECK(command.queryBegins == begins + 1 && command.queryOffset == limit - 8);
+        SDL_EndGPUOcclusionQuery(pass, limit - 8);
+        CHECK(command.queryEnds == command.queryBegins);
+        SDL_EndGPURenderPass(pass);
+    }
     return true;
 }
 

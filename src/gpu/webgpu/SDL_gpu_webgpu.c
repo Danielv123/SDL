@@ -686,8 +686,9 @@ typedef struct WebGPURenderer
 
     BlitPipelineCacheEntry *blitPipelines;
 
-    WGPUQuerySet timestampQuerySet;
+    WGPUPassTimestampWrites timestampWrites;
     WGPUQuerySet occlusionQuerySet;
+    WGPUBuffer queryResolveBuffer;
 
     struct blitResources
     {
@@ -1193,9 +1194,10 @@ typedef struct WebGPUCommandBuffer
     WebGPUQueuedUniformDataUpload *queuedUniformUploads;
 
     WebGPUBuffer *timestampQueryBuffer;
-    Uint32 numTimestampQueries;
+    Uint32 timestampOffsets[2];
 
     WebGPUBuffer *occlusionQueryBuffer;
+    Uint32 occlusionOffsets[MAX_OCCLUSION_QUERIES_PER_PASS];
     Uint32 occlusionQueryCount;
 
     Uint32 numQueuedUniformUploads;
@@ -4483,11 +4485,15 @@ static void WEBGPU_INTERNAL_ReleaseUniformResources(WebGPURenderer *renderer)
 
 static void WEBGPU_INTERNAL_ReleaseQuerySets(WebGPURenderer *renderer)
 {
-    if (WEBGPU_INTERNAL_IsFeatureEnabled(renderer, WGPUFeatureName_TimestampQuery)) {
-        wgpuQuerySetRelease(renderer->timestampQuerySet);
+    if (renderer->timestampWrites.querySet) {
+        wgpuQuerySetRelease(renderer->timestampWrites.querySet);
     }
-
-    wgpuQuerySetRelease(renderer->occlusionQuerySet);
+    if (renderer->occlusionQuerySet) {
+        wgpuQuerySetRelease(renderer->occlusionQuerySet);
+    }
+    if (renderer->queryResolveBuffer) {
+        wgpuBufferRelease(renderer->queryResolveBuffer);
+    }
 }
 
 static void WEBGPU_INTERNAL_ReleaseBlitResources(WebGPURenderer *renderer)
@@ -4539,7 +4545,6 @@ static WebGPUBuffer *WEBGPU_INTERNAL_CreateBuffer(WebGPURenderer *renderer, Uint
         }
 
         if (usageFlags & SDL_GPU_BUFFERUSAGE_QUERY) {
-            usages |= WGPUBufferUsage_QueryResolve;
             usages |= WGPUBufferUsage_CopySrc;
             usages |= WGPUBufferUsage_CopyDst;
         }
@@ -5737,6 +5742,56 @@ static void WEBGPU_INTERNAL_BindQueuedComputeResources(WebGPUCommandBuffer *cmdB
     cmdBuf->computeStageBinds.readWriteStorageBindGroupOutdated = false;
 }
 
+static const WGPUPassTimestampWrites *WEBGPU_INTERNAL_PrepareTimestampWrites(WebGPUCommandBuffer *cmdBuf, const SDL_GPUTimestampInfo *info)
+{
+    if (!info) {
+        return NULL;
+    }
+    if (!cmdBuf->renderer->timestampWrites.querySet) {
+        WEBGPU_INTERNAL_ClearTimestampOffsets(cmdBuf, info);
+        return NULL;
+    }
+
+    cmdBuf->timestampQueryBuffer = ((WebGPUBufferContainer *)info->timestamp_buffer)->activeBuffer;
+    WEBGPU_INTERNAL_TrackBuffer(cmdBuf, cmdBuf->timestampQueryBuffer);
+    cmdBuf->timestampOffsets[0] = info->pass_start_timestamp_offset;
+    cmdBuf->timestampOffsets[1] = info->pass_end_timestamp_offset;
+    return &cmdBuf->renderer->timestampWrites;
+}
+
+static void WEBGPU_INTERNAL_ResolveQueries(WebGPUCommandBuffer *cmdBuf, WGPUQuerySet querySet, WebGPUBuffer *destination, const Uint32 *offsets, Uint32 count)
+{
+    WGPUBuffer scratch = cmdBuf->renderer->queryResolveBuffer;
+
+    // WebGPU requires a 256-byte aligned resolve offset. Resolve dense query indices
+    // at zero and copy only the requested runs, leaving gaps in the SDL buffer intact.
+    wgpuCommandEncoderResolveQuerySet(cmdBuf->encoder, querySet, 0, count, scratch, 0);
+    for (Uint32 i = 0; i < count;) {
+        Uint32 first = i++;
+        while (i < count && offsets[i] == offsets[i - 1] + sizeof(Uint64)) {
+            ++i;
+        }
+        wgpuCommandEncoderCopyBufferToBuffer(cmdBuf->encoder, scratch, first * sizeof(Uint64),
+                                             destination->buffer, offsets[first], (i - first) * sizeof(Uint64));
+    }
+}
+
+static void WEBGPU_INTERNAL_ResolvePassQueries(WebGPUCommandBuffer *cmdBuf)
+{
+    if (cmdBuf->timestampQueryBuffer) {
+        WEBGPU_INTERNAL_ResolveQueries(cmdBuf, cmdBuf->renderer->timestampWrites.querySet, cmdBuf->timestampQueryBuffer,
+                                       cmdBuf->timestampOffsets, SDL_arraysize(cmdBuf->timestampOffsets));
+        cmdBuf->timestampQueryBuffer = NULL;
+    }
+
+    if (cmdBuf->occlusionQueryCount > 0) {
+        WEBGPU_INTERNAL_ResolveQueries(cmdBuf, cmdBuf->renderer->occlusionQuerySet, cmdBuf->occlusionQueryBuffer,
+                                       cmdBuf->occlusionOffsets, cmdBuf->occlusionQueryCount);
+        cmdBuf->occlusionQueryCount = 0;
+    }
+    cmdBuf->occlusionQueryBuffer = NULL;
+}
+
 static bool WEBGPU_BeginRenderPass(
     SDL_GPUCommandBuffer *commandBuffer,
     const SDL_GPURenderPassInfo *renderPassInfo,
@@ -5749,27 +5804,11 @@ static bool WEBGPU_BeginRenderPass(
     WGPURenderPassColorAttachment *colorAttachments;
     WGPURenderPassDepthStencilAttachment *depthStencilAttachment = NULL;
 
-    WGPUPassTimestampWrites timestampStuff = { 0 };
-
     if (createinfo != NULL && createinfo->view_mask != 0) {
         return SDL_SetError("Single-pass multiview is not supported by the WebGPU backend");
     }
 
-    if (renderPassInfo->timestamp_info != NULL) {
-        if (!WEBGPU_INTERNAL_IsFeatureEnabled(cmdBuf->renderer, WGPUFeatureName_TimestampQuery)) {
-            // Timestamps are unsupported. We'll clear the memory just in case.
-            WEBGPU_INTERNAL_ClearTimestampOffsets(cmdBuf, renderPassInfo->timestamp_info);
-        } else {
-            cmdBuf->timestampQueryBuffer = ((WebGPUBufferContainer *)renderPassInfo->timestamp_info->timestamp_buffer)->activeBuffer;
-            WEBGPU_INTERNAL_TrackBuffer(cmdBuf, cmdBuf->timestampQueryBuffer);
-
-            timestampStuff.querySet = cmdBuf->renderer->timestampQuerySet;
-            timestampStuff.endOfPassWriteIndex = renderPassInfo->timestamp_info->pass_end_timestamp_offset / 8;
-            timestampStuff.beginningOfPassWriteIndex = renderPassInfo->timestamp_info->pass_start_timestamp_offset / 8;
-
-            cmdBuf->numTimestampQueries = SDL_max(timestampStuff.beginningOfPassWriteIndex, timestampStuff.endOfPassWriteIndex) + 1;
-        }
-    }
+    desc.timestampWrites = WEBGPU_INTERNAL_PrepareTimestampWrites(cmdBuf, renderPassInfo->timestamp_info);
 
     if (renderPassInfo->occlusion_buffer != NULL) {
         cmdBuf->occlusionQueryBuffer = ((WebGPUBufferContainer *)renderPassInfo->occlusion_buffer)->activeBuffer;
@@ -5869,7 +5908,6 @@ static bool WEBGPU_BeginRenderPass(
     desc.colorAttachmentCount = renderPassInfo->num_color_targets;
     desc.depthStencilAttachment = renderPassInfo->depth_stencil_target_info != NULL ? depthStencilAttachment : NULL;
     desc.occlusionQuerySet = renderPassInfo->occlusion_buffer != NULL ? cmdBuf->renderer->occlusionQuerySet : NULL;
-    desc.timestampWrites = timestampStuff.querySet != NULL ? &timestampStuff : NULL;
     desc.label = (WGPUStringView){ NULL, 0 };
 
     cmdBuf->renderPassEncoder = wgpuCommandEncoderBeginRenderPass(cmdBuf->encoder, &desc);
@@ -5892,21 +5930,7 @@ static void WEBGPU_EndRenderPass(SDL_GPUCommandBuffer *commandBuffer)
     WebGPUCommandBuffer *cmdBuf = (WebGPUCommandBuffer *)commandBuffer;
 
     wgpuRenderPassEncoderEnd(cmdBuf->renderPassEncoder);
-
-    if (cmdBuf->timestampQueryBuffer != NULL) {
-        wgpuCommandEncoderResolveQuerySet(cmdBuf->encoder, cmdBuf->renderer->timestampQuerySet, 0, cmdBuf->numTimestampQueries, cmdBuf->timestampQueryBuffer->buffer, 0);
-
-        cmdBuf->timestampQueryBuffer = NULL;
-    }
-
-    if (cmdBuf->occlusionQueryBuffer != NULL) {
-        if (cmdBuf->occlusionQueryCount > 0) {
-            wgpuCommandEncoderResolveQuerySet(cmdBuf->encoder, cmdBuf->renderer->occlusionQuerySet, 0, cmdBuf->occlusionQueryCount, cmdBuf->occlusionQueryBuffer->buffer, 0);
-        }
-        cmdBuf->occlusionQueryBuffer = NULL;
-        cmdBuf->occlusionQueryCount = 0;
-    }
-
+    WEBGPU_INTERNAL_ResolvePassQueries(cmdBuf);
     wgpuRenderPassEncoderRelease(cmdBuf->renderPassEncoder);
 }
 
@@ -5916,11 +5940,13 @@ static void WEBGPU_BeginOcclusionQuery(
     Uint32 offset)
 {
     WebGPUCommandBuffer *cmdBuf = (WebGPUCommandBuffer *)commandBuffer;
-    const Uint32 queryIndex = offset / 8;
-    wgpuRenderPassEncoderBeginOcclusionQuery(cmdBuf->renderPassEncoder, queryIndex);
+    if (!cmdBuf->occlusionQueryBuffer || cmdBuf->occlusionQueryCount >= MAX_OCCLUSION_QUERIES_PER_PASS) {
+        SDL_SetError("Missing occlusion buffer or too many occlusion queries in a render pass");
+        return;
+    }
 
-    // Query indices correspond to byte offsets in the result buffer.
-    cmdBuf->occlusionQueryCount = SDL_max(cmdBuf->occlusionQueryCount, queryIndex + 1);
+    cmdBuf->occlusionOffsets[cmdBuf->occlusionQueryCount] = offset;
+    wgpuRenderPassEncoderBeginOcclusionQuery(cmdBuf->renderPassEncoder, cmdBuf->occlusionQueryCount);
 }
 
 static void WEBGPU_EndOcclusionQuery(
@@ -5928,7 +5954,10 @@ static void WEBGPU_EndOcclusionQuery(
     Uint32 offset)
 {
     WebGPUCommandBuffer *cmdBuf = (WebGPUCommandBuffer *)commandBuffer;
-    wgpuRenderPassEncoderEndOcclusionQuery(cmdBuf->renderPassEncoder);
+    if (cmdBuf->occlusionQueryBuffer && cmdBuf->occlusionQueryCount < MAX_OCCLUSION_QUERIES_PER_PASS) {
+        wgpuRenderPassEncoderEndOcclusionQuery(cmdBuf->renderPassEncoder);
+        ++cmdBuf->occlusionQueryCount;
+    }
 }
 
 static void WEBGPU_DrawPrimitives(SDL_GPUCommandBuffer *renderPass, Uint32 numVertices, uint32_t numInstances, uint32_t firstVertex, uint32_t firstInstance)
@@ -6020,27 +6049,8 @@ static void WEBGPU_BeginComputePass(SDL_GPUCommandBuffer *commandBuffer, const S
 {
     WebGPUCommandBuffer *cmdBuf = (WebGPUCommandBuffer *)commandBuffer;
     WGPUComputePassDescriptor passDesc = { 0 };
-    WGPUPassTimestampWrites timestampStuff = { 0 };
 
-    if (computePassInfo->timestamp_info != NULL) {
-        if (!WEBGPU_INTERNAL_IsFeatureEnabled(cmdBuf->renderer, WGPUFeatureName_TimestampQuery)) {
-            // Timestamps are unsupported. We'll clear the memory just in case.
-            WEBGPU_INTERNAL_ClearTimestampOffsets(cmdBuf, computePassInfo->timestamp_info);
-        } else {
-            cmdBuf->timestampQueryBuffer = ((WebGPUBufferContainer *)computePassInfo->timestamp_info->timestamp_buffer)->activeBuffer;
-            WEBGPU_INTERNAL_TrackBuffer(cmdBuf, cmdBuf->timestampQueryBuffer);
-
-            timestampStuff.querySet = cmdBuf->renderer->timestampQuerySet;
-            timestampStuff.endOfPassWriteIndex = computePassInfo->timestamp_info->pass_end_timestamp_offset / 8;
-            timestampStuff.beginningOfPassWriteIndex = computePassInfo->timestamp_info->pass_start_timestamp_offset / 8;
-
-            cmdBuf->numTimestampQueries = SDL_max(timestampStuff.beginningOfPassWriteIndex, timestampStuff.endOfPassWriteIndex) + 1;
-        }
-    }
-
-    passDesc.label = (WGPUStringView){ NULL, 0 };
-    passDesc.nextInChain = NULL;
-    passDesc.timestampWrites = timestampStuff.querySet != NULL ? &timestampStuff : NULL;
+    passDesc.timestampWrites = WEBGPU_INTERNAL_PrepareTimestampWrites(cmdBuf, computePassInfo->timestamp_info);
 
     cmdBuf->computePassEncoder = wgpuCommandEncoderBeginComputePass(cmdBuf->encoder, &passDesc);
     if (cmdBuf->computePassEncoder == NULL) {
@@ -6061,12 +6071,7 @@ static void WEBGPU_EndComputePass(SDL_GPUCommandBuffer *computePass)
     WebGPUCommandBuffer *cmdBuf = (WebGPUCommandBuffer *)computePass;
 
     wgpuComputePassEncoderEnd(cmdBuf->computePassEncoder);
-
-    if (cmdBuf->timestampQueryBuffer != NULL) {
-        wgpuCommandEncoderResolveQuerySet(cmdBuf->encoder, cmdBuf->renderer->timestampQuerySet, 0, cmdBuf->numTimestampQueries, cmdBuf->timestampQueryBuffer->buffer, 0);
-        cmdBuf->timestampQueryBuffer = NULL;
-    }
-
+    WEBGPU_INTERNAL_ResolvePassQueries(cmdBuf);
     wgpuComputePassEncoderRelease(cmdBuf->computePassEncoder);
 }
 
@@ -6552,13 +6557,31 @@ static void WEBGPU_INTERNAL_InitUniformResources(WebGPURenderer *renderer)
     }
 }
 
-static void WEBGPU_INTERNAL_InitQuerySets(WebGPURenderer *renderer)
+static bool WEBGPU_INTERNAL_InitQuerySets(WebGPURenderer *renderer)
 {
     if (WEBGPU_INTERNAL_IsFeatureEnabled(renderer, WGPUFeatureName_TimestampQuery)) {
-        renderer->timestampQuerySet = wgpuDeviceCreateQuerySet(renderer->device, &(WGPUQuerySetDescriptor){ .count = MAX_TIMESTAMP_QUERIES, .type = WGPUQueryType_Timestamp });
+        renderer->timestampWrites.querySet = wgpuDeviceCreateQuerySet(renderer->device, &(WGPUQuerySetDescriptor){ .count = 2, .type = WGPUQueryType_Timestamp });
+        renderer->timestampWrites.beginningOfPassWriteIndex = 0;
+        renderer->timestampWrites.endOfPassWriteIndex = 1;
+        if (!renderer->timestampWrites.querySet) {
+            return SDL_SetError("Could not create WebGPU timestamp query set");
+        }
     }
 
     renderer->occlusionQuerySet = wgpuDeviceCreateQuerySet(renderer->device, &(WGPUQuerySetDescriptor){ .count = MAX_OCCLUSION_QUERIES_PER_PASS, .type = WGPUQueryType_Occlusion });
+    if (!renderer->occlusionQuerySet) {
+        return SDL_SetError("Could not create WebGPU occlusion query set");
+    }
+
+    // All resolves and copies run in order on the same queue, like the query sets.
+    renderer->queryResolveBuffer = wgpuDeviceCreateBuffer(renderer->device, &(WGPUBufferDescriptor){
+        .size = SDL_max(2, MAX_OCCLUSION_QUERIES_PER_PASS) * sizeof(Uint64),
+        .usage = WGPUBufferUsage_QueryResolve | WGPUBufferUsage_CopySrc
+    });
+    if (!renderer->queryResolveBuffer) {
+        return SDL_SetError("Could not create WebGPU query resolve buffer");
+    }
+    return true;
 }
 
 static bool WEBGPU_Cancel(SDL_GPUCommandBuffer *commandBuffer)
@@ -6934,11 +6957,15 @@ static SDL_GPUDevice *WEBGPU_CreateDevice(bool debugMode, bool preferLowPower, S
     WEBGPU_INTERNAL_InitDeviceProperties(renderer);
     WEBGPU_INTERNAL_InitUniformResources(renderer);
     WEBGPU_INTERNAL_InitBlitResources(renderer);
-    WEBGPU_INTERNAL_InitQuerySets(renderer);
 
     result = SDL_calloc(1, sizeof(SDL_GPUDevice));
 
     result->driverData = (SDL_GPURenderer *)renderer;
+    if (!WEBGPU_INTERNAL_InitQuerySets(renderer)) {
+        WEBGPU_DestroyDevice(result);
+        return NULL;
+    }
+
     result->shader_formats = SDL_GPU_SHADERFORMAT_WGSL;
 
     ASSIGN_DRIVER(WEBGPU)
