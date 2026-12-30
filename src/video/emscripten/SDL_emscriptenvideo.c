@@ -22,6 +22,8 @@
 
 #ifdef SDL_VIDEO_DRIVER_EMSCRIPTEN
 
+#include <emscripten/threading.h>
+
 #include "../SDL_sysvideo.h"
 #include "../SDL_pixels_c.h"
 #include "../../events/SDL_events_c.h"
@@ -203,8 +205,14 @@ static SDL_VideoDevice *Emscripten_CreateDevice(void)
     return device;
 }
 
-static bool Emscripten_ShowMessagebox(const SDL_MessageBoxData *messageboxdata, int *buttonID) {
-    if (emscripten_has_asyncify() && SDL_GetHintBoolean(SDL_HINT_EMSCRIPTEN_ASYNCIFY, true)) {
+static bool Emscripten_ShowMessagebox(const SDL_MessageBoxData *messageboxdata, int *buttonID)
+{
+    const bool browser_thread = emscripten_is_main_browser_thread();
+    *buttonID = -1;
+
+    // A worker can wait for a real modal dialog without blocking the browser.
+    if (messageboxdata->numbuttons > 0 &&
+        (!browser_thread || (emscripten_has_asyncify() && SDL_GetHintBoolean(SDL_HINT_EMSCRIPTEN_ASYNCIFY, true)))) {
         char dialog_background[32];
         char dialog_color[32];
         char button_border[32];
@@ -237,7 +245,7 @@ static bool Emscripten_ShowMessagebox(const SDL_MessageBoxData *messageboxdata, 
         // TODO: Handle parent window when multiple windows can be added in Emscripten builds
         char dialog_id[64];
         SDL_snprintf(dialog_id, sizeof(dialog_id), "SDL3_messagebox_%u", SDL_rand_bits());
-        EM_ASM({
+        MAIN_THREAD_EM_ASM({
             var title = UTF8ToString($0);
             var message = UTF8ToString($1);
             var background = UTF8ToString($2);
@@ -261,14 +269,29 @@ static bool Emscripten_ShowMessagebox(const SDL_MessageBoxData *messageboxdata, 
             p.innerText = message;
             dialog.append(p);
 
-            dialog.showModal();
+            // Keep the window's SDL keyboard handler from consuming the
+            // dialog's native Tab and Space behavior or forwarding keystrokes.
+            dialog.addEventListener("keydown", function(e) {
+                e.stopPropagation();
+                // Enter and Space activate a focused button after native Tab navigation.
+                var button = e.key === "Escape" ? dialog.escapeButton : null;
+                if (e.key === "Enter" && e.target.tagName !== "BUTTON") {
+                    button = dialog.returnButton;
+                }
+                if (button) {
+                    e.preventDefault();
+                    button.click();
+                }
+            });
+            dialog.addEventListener("keypress", e => e.stopPropagation());
+            dialog.addEventListener("keyup", e => e.stopPropagation());
         }, messageboxdata->title, messageboxdata->message, dialog_background, dialog_color, dialog_id);
 
         int i;
         for (i = 0; i < messageboxdata->numbuttons; ++i) {
             SDL_MessageBoxButtonData button = messageboxdata->buttons[i];
 
-            const int created = EM_ASM_INT({
+            const int created = MAIN_THREAD_EM_ASM_INT({
                     var dialog_id = UTF8ToString($0);
                     var text = UTF8ToString($1);
                     var responseId = $2;
@@ -288,18 +311,12 @@ static bool Emscripten_ShowMessagebox(const SDL_MessageBoxData *messageboxdata, 
                     button.style.borderColor = border;
                     button.style.backgroundColor = background;
 
-                    dialog.addEventListener('keydown', function(e) {
-                        if (clickOnReturn && e.key === "Enter") {
-                            e.preventDefault();
-                            button.click();
-                        } else if (clickOnEscape && e.key === "Escape") {
-                            e.preventDefault();
-                            button.click();
-                        }
-                    });
-                    dialog.addEventListener('cancel', function(e){
-                        e.preventDefault();
-                    });
+                    if (clickOnReturn) {
+                        dialog.returnButton = button;
+                    }
+                    if (clickOnEscape) {
+                        dialog.escapeButton = button;
+                    }
 
                     button.onmouseenter = function(e){
                         button.style.backgroundColor = hovered;
@@ -325,51 +342,68 @@ static bool Emscripten_ShowMessagebox(const SDL_MessageBoxData *messageboxdata, 
             );
 
             if (!created) {
+                return SDL_SetError("Message box was removed before it could be displayed");
+            }
+        }
+
+        if (!MAIN_THREAD_EM_ASM_INT({
+            var dialog = document.getElementById(UTF8ToString($0));
+            if (!dialog) {
                 return false;
             }
-        }
-
-        while (true) {
-            // give back control to browser for screen refresh
-            emscripten_sleep(0);
-
-            const int dialog_open = EM_ASM_INT({
-                var dialog_id = UTF8ToString($0);
-
-                var dialog = document.getElementById(dialog_id);
-                if (!dialog) {
-                    return false;
+            try {
+                dialog.showModal();
+                if (dialog.returnButton) {
+                    dialog.returnButton.focus();
                 }
-                return dialog.open;
-            }, dialog_id);
-
-            if (dialog_open) {
-                continue;
+                return true;
+            } catch (e) {
+                dialog.remove();
+                return false;
             }
-
-            *buttonID = EM_ASM_INT({
-                var dialog_id = UTF8ToString($0);
-                var dialog = document.getElementById(dialog_id);
-                if (!dialog) {
-                    return 0;
-                }
-                try
-                {
-                    return parseInt(dialog.returnValue);
-                }
-                catch(e)
-                {
-                    return 0;
-                }
-            }, dialog_id);
-            break;
+        }, dialog_id)) {
+            return SDL_SetError("Could not display the message box");
         }
 
+        do {
+            if (browser_thread) {
+                emscripten_sleep(0);
+            } else {
+                emscripten_thread_sleep(10);
+            }
+        } while (MAIN_THREAD_EM_ASM_INT({
+            var dialog = document.getElementById(UTF8ToString($0));
+            return !!(dialog && dialog.open);
+        }, dialog_id));
+
+        *buttonID = MAIN_THREAD_EM_ASM_INT({
+            var dialog = document.getElementById(UTF8ToString($0));
+            if (!dialog) {
+                return -1;
+            }
+            dialog.remove();
+            return dialog.returnValue === "" ? -1 : Number(dialog.returnValue);
+        }, dialog_id);
     } else {
-        // Cannot add elements to DOM and block without Asyncify. So, fall back to the alert function.
-        EM_ASM({
-            alert(UTF8ToString($0) + "\n\n" + UTF8ToString($1));
-        }, messageboxdata->title, messageboxdata->message);
+        // A synchronous browser call can acknowledge a message or confirm
+        // one action. It can't present multiple application-defined choices.
+        if (messageboxdata->numbuttons > 1) {
+            return SDL_SetError("Multiple message box buttons require Asyncify, JSPI or a worker thread");
+        }
+
+        const SDL_MessageBoxButtonData *button = messageboxdata->numbuttons ? messageboxdata->buttons : NULL;
+        if (!button || (button->flags & SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT)) {
+            MAIN_THREAD_EM_ASM({
+                alert(UTF8ToString($0) + "\n\n" + UTF8ToString($1));
+            }, messageboxdata->title, messageboxdata->message);
+            if (button) {
+                *buttonID = button->buttonID;
+            }
+        } else if (MAIN_THREAD_EM_ASM_INT({
+            return confirm(UTF8ToString($0) + "\n\n" + UTF8ToString($1) + "\n\n" + UTF8ToString($2));
+        }, messageboxdata->title, messageboxdata->message, button->text)) {
+            *buttonID = button->buttonID;
+        }
     }
     return true;
 }
