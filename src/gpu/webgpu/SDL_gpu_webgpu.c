@@ -5088,6 +5088,57 @@ static void WEBGPU_INTERNAL_CopyTextureBuffer(
         return;
     }
 
+    const bool depth = IsDepthFormat(format);
+    const bool splitRows = rowPitch % 256 != 0 || (depth && copy->offset % 4 != 0);
+    if (depth) {
+        // Only D16 allows buffer uploads. D16 and D32 allow readback.
+        if (format != SDL_GPU_TEXTUREFORMAT_D16_UNORM && (upload || format != SDL_GPU_TEXTUREFORMAT_D32_FLOAT)) {
+            SDL_SetError("Unsupported WebGPU depth buffer copy");
+            return;
+        }
+        if (copy->offset % blockSize || region->x || region->y || texture->header.info.sample_count != SDL_GPU_SAMPLECOUNT_1 ||
+            region->mip_level >= texture->header.info.num_levels || region->mip_level >= 32 ||
+            region->w != SDL_max(1u, texture->header.info.width >> region->mip_level) ||
+            region->h != SDL_max(1u, texture->header.info.height >> region->mip_level)) {
+            SDL_SetError("WebGPU depth copies require an aligned offset and a complete mip per layer");
+            return;
+        }
+    }
+
+    // WebGPU forbids splitting a depth subresource into texture rows.
+    // Reuse a single padded mip buffer for each layer.
+    WGPUTexelCopyBufferInfo padded = { 0 };
+    WGPUTexelCopyTextureInfo halfRow = { .aspect = WGPUTextureAspect_All };
+    if (depth && splitRows && (copyRows > 1 || copy->offset % 4 || (region->d > 1 && (rowsPerImage * rowPitch) % 4))) {
+        padded.layout.bytesPerRow = (Uint32)ALIGN_VALUE(rowBytes, 256);
+        padded.layout.rowsPerImage = copyRows;
+        padded.buffer = wgpuDeviceCreateBuffer(cmdBuf->renderer->device, &(WGPUBufferDescriptor){
+            .size = (Uint64)padded.layout.bytesPerRow * copyRows,
+            .usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst,
+        });
+        if (!padded.buffer) {
+            SDL_SetError("Failed to allocate WebGPU depth copy buffer");
+            return;
+        }
+        if ((copy->offset | rowBytes | rowPitch) % 4) {
+            // Buffer-to-buffer copies require four-byte aligned sizes and
+            // offsets. A single R16Uint row preserves each D16 texel exactly.
+            halfRow.texture = wgpuDeviceCreateTexture(cmdBuf->renderer->device, &(WGPUTextureDescriptor){
+                .dimension = WGPUTextureDimension_2D,
+                .usage = WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst,
+                .format = WGPUTextureFormat_R16Uint,
+                .size = { region->w, 1, 1 },
+                .mipLevelCount = 1,
+                .sampleCount = 1,
+            });
+            if (!halfRow.texture) {
+                wgpuBufferRelease(padded.buffer);
+                SDL_SetError("Failed to allocate WebGPU depth copy row");
+                return;
+            }
+        }
+    }
+
     if (cycle) {
         if (upload) {
             WEBGPU_INTERNAL_CycleTextureContainer(cmdBuf->renderer, texture);
@@ -5108,13 +5159,12 @@ static void WEBGPU_INTERNAL_CopyTextureBuffer(
         .aspect = WGPUTextureAspect_All,
         .texture = texture->activeTexture->texture,
         .mipLevel = region->mip_level,
-        .origin = { .x = region->x },
+        .origin = { .x = region->x, .y = region->y },
     };
     WGPUTexelCopyBufferInfo bufferInfo = { .buffer = buffer->activeBuffer->buffer };
 
     // WebGPU requires a 256-byte row pitch for multi-row copies. For other pitches,
     // copy individual block rows without a stride so no padding bytes are touched.
-    const bool splitRows = rowPitch % 256 != 0;
     WGPUExtent3D extent = {
         .width = ALIGN_VALUE(region->w, blockWidth),
         .height = splitRows ? blockHeight : copyRows * blockHeight,
@@ -5125,15 +5175,42 @@ static void WEBGPU_INTERNAL_CopyTextureBuffer(
 
     for (Uint32 layer = 0; layer < (splitRows ? region->d : 1); ++layer) {
         textureInfo.origin.z = region->z + region->layer + layer;
+        const WGPUExtent3D mip = { region->w, region->h, 1 };
+        if (padded.buffer && !upload) {
+            wgpuCommandEncoderCopyTextureToBuffer(cmdBuf->encoder, &textureInfo, &padded, &mip);
+        }
         for (Uint32 row = 0; row < (splitRows ? copyRows : 1); ++row) {
-            textureInfo.origin.y = region->y + row * blockHeight;
             bufferInfo.layout.offset = copy->offset + ((Uint64)layer * rowsPerImage + row) * rowPitch;
+            if (padded.buffer) {
+                WGPUTexelCopyBufferInfo paddedRow = bufferInfo;
+                paddedRow.buffer = padded.buffer;
+                paddedRow.layout.offset = (Uint64)row * padded.layout.bytesPerRow;
+                const WGPUTexelCopyBufferInfo *src = upload ? &bufferInfo : &paddedRow;
+                const WGPUTexelCopyBufferInfo *dst = upload ? &paddedRow : &bufferInfo;
+                if (halfRow.texture) {
+                    wgpuCommandEncoderCopyBufferToTexture(cmdBuf->encoder, src, &halfRow, &extent);
+                    wgpuCommandEncoderCopyTextureToBuffer(cmdBuf->encoder, &halfRow, dst, &extent);
+                } else {
+                    wgpuCommandEncoderCopyBufferToBuffer(cmdBuf->encoder, src->buffer, src->layout.offset, dst->buffer, dst->layout.offset, rowBytes);
+                }
+                continue;
+            }
+            textureInfo.origin.y = region->y + row * blockHeight;
             if (upload) {
                 wgpuCommandEncoderCopyBufferToTexture(cmdBuf->encoder, &bufferInfo, &textureInfo, &extent);
             } else {
                 wgpuCommandEncoderCopyTextureToBuffer(cmdBuf->encoder, &textureInfo, &bufferInfo, &extent);
             }
         }
+        if (padded.buffer && upload) {
+            wgpuCommandEncoderCopyBufferToTexture(cmdBuf->encoder, &padded, &textureInfo, &mip);
+        }
+    }
+    if (halfRow.texture) {
+        wgpuTextureRelease(halfRow.texture);
+    }
+    if (padded.buffer) {
+        wgpuBufferRelease(padded.buffer);
     }
 
     WEBGPU_INTERNAL_TrackTexture(cmdBuf, texture->activeTexture);

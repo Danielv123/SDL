@@ -6416,9 +6416,12 @@ extern SDL_DECLSPEC SDL_GPUCopyPass * SDLCALL SDL_BeginGPUCopyPass2(
  * 512 bytes. If they are not, SDL will make a temporary copy of the data that
  * is properly aligned, but this adds overhead to the transfer process. Apps
  * can avoid this by aligning their data appropriately, or using a different
- * GPU backend than Direct3D 12. Note that the WebGPU backend inherits
- * Direct3D's 256-byte BPR alignment rules, and therefore also presents the
- * same behaviour.
+ * GPU backend than Direct3D 12.
+ *
+ * On WebGPU, aligning each row to 256 bytes can avoid extra copy commands.
+ * Depth uploads require SDL_GPU_TEXTUREFORMAT_D16_UNORM and a complete,
+ * single-sampled mip level for each destination layer. Other depth uploads
+ * set an SDL error and record no copy.
  *
  * \param copy_pass a copy pass handle.
  * \param source the source transfer buffer with image layout information.
@@ -6567,6 +6570,12 @@ extern SDL_DECLSPEC void SDLCALL SDL_CopyGPUBufferToTexture(
  * is properly aligned, but this adds overhead to the transfer process. Apps
  * can avoid this by aligning their data appropriately, or using a different
  * GPU backend than Direct3D 12.
+ *
+ * On WebGPU, aligning each row to 256 bytes can avoid extra copy commands.
+ * Depth downloads require SDL_GPU_TEXTUREFORMAT_D16_UNORM or
+ * SDL_GPU_TEXTUREFORMAT_D32_FLOAT and a complete, single-sampled mip level
+ * for each source layer. Other depth downloads set an SDL error and record
+ * no copy.
  *
  * \param copy_pass a copy pass handle.
  * \param source the source texture region.
