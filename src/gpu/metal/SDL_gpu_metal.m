@@ -423,6 +423,27 @@ static MTLTextureType SDLToMetal_TextureType(SDL_GPUTextureType textureType, boo
     }
 }
 
+static MTLTextureUsage SDLToMetal_TextureUsage(SDL_GPUTextureUsageFlags usage)
+{
+    MTLTextureUsage result = MTLTextureUsageUnknown;
+    if (usage & (SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET)) {
+        result |= MTLTextureUsageRenderTarget;
+    }
+    if (usage & (SDL_GPU_TEXTUREUSAGE_SAMPLER |
+                 SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ |
+                 SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ)) {
+        result |= MTLTextureUsageShaderRead;
+    }
+    if (usage & (SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_WRITE | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE)) {
+        result |= MTLTextureUsageShaderWrite;
+    }
+    if (usage & (SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_SIMULTANEOUS_READ_WRITE |
+                 SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE)) {
+        result |= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    }
+    return result;
+}
+
 static MTLColorWriteMask SDLToMetal_ColorWriteMask(
     SDL_GPUColorComponentFlags mask)
 {
@@ -2340,22 +2361,7 @@ static MetalTexture *METAL_INTERNAL_CreateTexture(
         }
     }
 
-    textureDescriptor.usage = 0;
-    if (createinfo->usage & (SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
-                             SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET)) {
-        textureDescriptor.usage |= MTLTextureUsageRenderTarget;
-    }
-    if (createinfo->usage & (SDL_GPU_TEXTUREUSAGE_SAMPLER |
-                             SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ |
-                             SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ)) {
-        textureDescriptor.usage |= MTLTextureUsageShaderRead;
-    }
-    if (createinfo->usage & (SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_WRITE |
-                             SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_SIMULTANEOUS_READ_WRITE |
-                             SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE |
-                             SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE)) {
-        textureDescriptor.usage |= MTLTextureUsageShaderWrite;
-    }
+    textureDescriptor.usage = SDLToMetal_TextureUsage(createinfo->usage);
 
     texture = [renderer->device newTextureWithDescriptor:textureDescriptor];
     if (texture == NULL) {
@@ -2674,19 +2680,14 @@ static MetalTextureContainer *METAL_INTERNAL_CreateExternalTextureContainer(
     }
 
     if (externalTexture.usage != MTLTextureUsageUnknown) {
-        if ((createinfo->usage & (SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET)) &&
-            !(externalTexture.usage & MTLTextureUsageRenderTarget)) {
+        const MTLTextureUsage missingUsage = SDLToMetal_TextureUsage(createinfo->usage) & ~externalTexture.usage;
+        if (missingUsage & MTLTextureUsageRenderTarget) {
             SET_STRING_ERROR_AND_RETURN("Imported MTLTexture is missing MTLTextureUsageRenderTarget", NULL);
         }
-        if ((createinfo->usage & (SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ)) &&
-            !(externalTexture.usage & MTLTextureUsageShaderRead)) {
+        if (missingUsage & MTLTextureUsageShaderRead) {
             SET_STRING_ERROR_AND_RETURN("Imported MTLTexture is missing MTLTextureUsageShaderRead", NULL);
         }
-        if ((createinfo->usage & (SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_WRITE |
-                                  SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_SIMULTANEOUS_READ_WRITE |
-                                  SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE |
-                                  SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE)) &&
-            !(externalTexture.usage & MTLTextureUsageShaderWrite)) {
+        if (missingUsage & MTLTextureUsageShaderWrite) {
             SET_STRING_ERROR_AND_RETURN("Imported MTLTexture is missing MTLTextureUsageShaderWrite", NULL);
         }
     }
@@ -2832,6 +2833,44 @@ static MetalTexture *METAL_INTERNAL_PrepareTextureForWrite(
     }
 
     return container->activeTexture;
+}
+
+// This function assumes that it's called from within an autorelease pool
+static id<MTLTexture> METAL_INTERNAL_PrepareStorageTexture(
+    MetalCommandBuffer *commandBuffer,
+    const SDL_GPUStorageTextureReadWriteBinding *binding)
+{
+    MetalTextureContainer *container = (MetalTextureContainer *)binding->texture;
+    MetalTexture *texture = METAL_INTERNAL_PrepareTextureForWrite(commandBuffer->renderer, container, binding->cycle);
+    const SDL_GPUTextureCreateInfo *info = &container->header.info;
+    const MTLPixelFormat format = SDLToMetal_TextureFormat(info->format);
+    const bool allLayers = binding->layer == SDL_GPU_STORAGE_TEXTURE_ALL_LAYERS;
+    MTLTextureType viewType = SDLToMetal_TextureType(info->type, false);
+    NSRange slices = NSMakeRange(allLayers ? 0 : binding->layer, 1);
+
+    METAL_INTERNAL_TrackTexture(commandBuffer, texture);
+
+    // Metal cube views must span complete cubes. Expose one face as a 2D texture.
+    if (viewType == MTLTextureTypeCube || viewType == MTLTextureTypeCubeArray) {
+        viewType = allLayers ? MTLTextureType2DArray : MTLTextureType2D;
+    }
+    if (allLayers && viewType == MTLTextureType2DArray) {
+        slices.length = info->layer_count_or_depth;
+    }
+
+    if (texture->handle.pixelFormat == format &&
+        texture->handle.textureType == viewType &&
+        binding->mip_level == 0 &&
+        texture->handle.mipmapLevelCount == 1 &&
+        slices.location == 0 &&
+        slices.length == texture->handle.arrayLength) {
+        return texture->handle;
+    }
+
+    return [texture->handle newTextureViewWithPixelFormat:format
+                                             textureType:viewType
+                                                  levels:NSMakeRange(binding->mip_level, 1)
+                                                  slices:slices];
 }
 
 // This function assumes that it's called from within an autorelease pool
@@ -4206,20 +4245,8 @@ static bool METAL_BeginRenderPass(
         // Barriers on read-write storage resources.
 
         for (Uint32 i = 0; i < renderPassInfo->num_readwrite_vertex_storage_texture_bindings; i += 1) {
-            MetalTextureContainer *textureContainer = (MetalTextureContainer *)renderPassInfo->readwrite_vertex_storage_texture_bindings[i].texture;
-            MetalTexture *texture = METAL_INTERNAL_PrepareTextureForWrite(
-                renderer,
-                textureContainer,
-                renderPassInfo->readwrite_vertex_storage_texture_bindings[i].cycle);
-
-            METAL_INTERNAL_TrackTexture(metalCommandBuffer, texture);
-
-            id<MTLTexture> textureView = [texture->handle newTextureViewWithPixelFormat:SDLToMetal_TextureFormat(textureContainer->header.info.format)
-                                                                            textureType:SDLToMetal_TextureType(textureContainer->header.info.type, false)
-                                                                                 levels:NSMakeRange(renderPassInfo->readwrite_vertex_storage_texture_bindings[i].mip_level, 1)
-                                                                                 slices:NSMakeRange(renderPassInfo->readwrite_vertex_storage_texture_bindings[i].layer, 1)];
-
-            metalCommandBuffer->vertexReadWriteStorageTextures[i] = textureView;
+            metalCommandBuffer->vertexReadWriteStorageTextures[i] = METAL_INTERNAL_PrepareStorageTexture(
+                metalCommandBuffer, &renderPassInfo->readwrite_vertex_storage_texture_bindings[i]);
         }
 
         for (Uint32 i = 0; i < renderPassInfo->num_readwrite_vertex_storage_buffer_bindings; i += 1) {
@@ -4238,20 +4265,8 @@ static bool METAL_BeginRenderPass(
         }
 
         for (Uint32 i = 0; i < renderPassInfo->num_readwrite_fragment_storage_texture_bindings; i += 1) {
-            MetalTextureContainer *textureContainer = (MetalTextureContainer*)renderPassInfo->readwrite_fragment_storage_texture_bindings[i].texture;
-            MetalTexture *texture = METAL_INTERNAL_PrepareTextureForWrite(
-                renderer,
-                textureContainer,
-                renderPassInfo->readwrite_fragment_storage_texture_bindings[i].cycle);
-
-            METAL_INTERNAL_TrackTexture(metalCommandBuffer, texture);
-
-            id<MTLTexture> textureView = [texture->handle newTextureViewWithPixelFormat:SDLToMetal_TextureFormat(textureContainer->header.info.format)
-                                                                            textureType:SDLToMetal_TextureType(textureContainer->header.info.type, false)
-                                                                                 levels:NSMakeRange(renderPassInfo->readwrite_fragment_storage_texture_bindings[i].mip_level, 1)
-                                                                                 slices:NSMakeRange(renderPassInfo->readwrite_fragment_storage_texture_bindings[i].layer, 1)];
-
-            metalCommandBuffer->fragmentReadWriteStorageTextures[i] = textureView;
+            metalCommandBuffer->fragmentReadWriteStorageTextures[i] = METAL_INTERNAL_PrepareStorageTexture(
+                metalCommandBuffer, &renderPassInfo->readwrite_fragment_storage_texture_bindings[i]);
         }
 
         for (Uint32 i = 0; i < renderPassInfo->num_readwrite_fragment_storage_buffer_bindings; i += 1) {
@@ -5377,9 +5392,6 @@ static void METAL_BeginComputePass(
     @autoreleasepool {
         MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
 
-        MetalTextureContainer *textureContainer;
-        MetalTexture *texture;
-        id<MTLTexture> textureView;
         MetalBufferContainer *bufferContainer;
         MetalBuffer *buffer;
 
@@ -5410,48 +5422,8 @@ static void METAL_BeginComputePass(
         }
 
         for (Uint32 i = 0; i < numStorageTextureBindings; i += 1) {
-            textureContainer = (MetalTextureContainer *)storageTextureBindings[i].texture;
-
-            texture = METAL_INTERNAL_PrepareTextureForWrite(
-                metalCommandBuffer->renderer,
-                textureContainer,
-                storageTextureBindings[i].cycle);
-
-            METAL_INTERNAL_TrackTexture(metalCommandBuffer, texture);
-
-            const bool bindAllLayers = (storageTextureBindings[i].layer == SDL_GPU_STORAGE_TEXTURE_ALL_LAYERS);
-            const SDL_GPUTextureType texType = textureContainer->header.info.type;
-            const MTLPixelFormat targetFormat = SDLToMetal_TextureFormat(textureContainer->header.info.format);
-            MTLTextureType viewType = SDLToMetal_TextureType(texType, false);
-            NSRange sliceRange;
-            if (bindAllLayers) {
-                if (texType == SDL_GPU_TEXTURETYPE_2D_ARRAY ||
-                    texType == SDL_GPU_TEXTURETYPE_CUBE ||
-                    texType == SDL_GPU_TEXTURETYPE_CUBE_ARRAY) {
-                    viewType = MTLTextureType2DArray;
-                    sliceRange = NSMakeRange(0, textureContainer->header.info.layer_count_or_depth);
-                } else {
-                    sliceRange = NSMakeRange(0, 1);
-                }
-            } else {
-                sliceRange = NSMakeRange(storageTextureBindings[i].layer, 1);
-            }
-
-            if (texture->handle.pixelFormat == targetFormat &&
-                texture->handle.textureType == viewType &&
-                storageTextureBindings[i].mip_level == 0 &&
-                texture->handle.mipmapLevelCount == 1 &&
-                sliceRange.location == 0 &&
-                sliceRange.length == texture->handle.arrayLength) {
-                textureView = texture->handle;
-            } else {
-                textureView = [texture->handle newTextureViewWithPixelFormat:targetFormat
-                                                                 textureType:viewType
-                                                                      levels:NSMakeRange(storageTextureBindings[i].mip_level, 1)
-                                                                      slices:sliceRange];
-            }
-
-            metalCommandBuffer->computeReadWriteTextures[i] = textureView;
+            metalCommandBuffer->computeReadWriteTextures[i] = METAL_INTERNAL_PrepareStorageTexture(
+                metalCommandBuffer, &storageTextureBindings[i]);
         }
 
         for (Uint32 i = 0; i < numStorageBufferBindings; i += 1) {
