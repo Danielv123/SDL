@@ -953,6 +953,7 @@ struct WebGPUBufferContainer
 typedef struct WebGPUTextureView
 {
     WGPUTextureView view;
+    WGPUTextureViewDimension dimension;
     WebGPUTexture *parent;
 
     Uint64 identifier;
@@ -974,6 +975,7 @@ struct WebGPUTexture
 
     Uint32 textureViewCount;
     Uint32 textureViewCapacity;
+    Uint32 layeredViewOffset;
 };
 
 struct WebGPUTextureContainer
@@ -2453,7 +2455,7 @@ static void WEBGPU_INTERNAL_GenerateBindGroupLayoutsForCurrentGraphicsBinds(WebG
                 .storageTexture = {
                     .access = WGPUStorageTextureAccess_ReadOnly,
                     .format = SDLToWebGPU_TextureFormat[textureViewVert->parent->format],
-                    .viewDimension = SDLToWebGPU_TextureTypeToViewDimension[textureViewVert->parent->type],
+                    .viewDimension = textureViewVert->dimension,
                 },
                 .visibility = WGPUShaderStage_Vertex,
             };
@@ -2468,7 +2470,7 @@ static void WEBGPU_INTERNAL_GenerateBindGroupLayoutsForCurrentGraphicsBinds(WebG
                 .storageTexture = {
                     .access = WGPUStorageTextureAccess_ReadOnly,
                     .format = SDLToWebGPU_TextureFormat[textureViewFrag->parent->format],
-                    .viewDimension = SDLToWebGPU_TextureTypeToViewDimension[textureViewFrag->parent->type],
+                    .viewDimension = textureViewFrag->dimension,
                 },
                 .visibility = WGPUShaderStage_Fragment,
             };
@@ -2540,7 +2542,7 @@ static void WEBGPU_INTERNAL_GenerateBindGroupLayoutsForCurrentGraphicsBinds(WebG
                 .storageTexture = {
                     .access = WEBGPU_INTERNAL_GraphicsStorageAccess(textureViewFrag->parent->container->header.info.usage),
                     .format = SDLToWebGPU_TextureFormat[textureViewFrag->parent->format],
-                    .viewDimension = SDLToWebGPU_TextureTypeToViewDimension[textureViewFrag->parent->type],
+                    .viewDimension = textureViewFrag->dimension,
                 },
                 .visibility = WGPUShaderStage_Fragment,
             };
@@ -2699,7 +2701,7 @@ static void WEBGPU_INTERNAL_GenerateBindGroupLayoutsForCurrentComputeBinds(WebGP
                 .storageTexture = {
                     .access = WGPUStorageTextureAccess_Undefined,
                     .format = SDLToWebGPU_TextureFormat[textureViewRW->parent->format],
-                    .viewDimension = SDLToWebGPU_TextureTypeToViewDimension[textureViewRW->parent->type],
+                    .viewDimension = textureViewRW->dimension,
                 },
                 .visibility = WGPUShaderStage_Compute,
             };
@@ -2725,7 +2727,7 @@ static void WEBGPU_INTERNAL_GenerateBindGroupLayoutsForCurrentComputeBinds(WebGP
                 .storageTexture = {
                     .access = WGPUStorageTextureAccess_ReadOnly,
                     .format = SDLToWebGPU_TextureFormat[textureViewRO->parent->format],
-                    .viewDimension = SDLToWebGPU_TextureTypeToViewDimension[textureViewRO->parent->type],
+                    .viewDimension = textureViewRO->dimension,
                 },
                 .visibility = WGPUShaderStage_Compute,
             };
@@ -3413,61 +3415,34 @@ static WGPUBindGroup WEBGPU_INTERNAL_GetBindGroup(WebGPUCommandBuffer *cmdBuf, W
     return result->bindGroup;
 }
 
-static WebGPUTextureView *WEBGPU_INTERNAL_CreateTextureView(WebGPURenderer *renderer, WebGPUTexture *texture, int depth, int mipLevel)
+// A negative layer or mip level selects the full range of that axis.
+static WebGPUTextureView *WEBGPU_INTERNAL_CreateTextureView(WebGPURenderer *renderer, WebGPUTexture *texture, int layer, int mipLevel)
 {
     WebGPUTextureView *result = NULL;
+    WGPUTextureViewDimension dimension = SDLToWebGPU_TextureTypeToViewDimension[texture->type];
 
-    WGPUTextureFormat format = wgpuTextureGetFormat(texture->texture);
-    WGPUTextureUsage usages = wgpuTextureGetUsage(texture->texture);
-    WGPUTextureViewDimension dimension = WGPUTextureViewDimension_Undefined;
-
-    Uint32 mipLevelCount = wgpuTextureGetMipLevelCount(texture->texture);
-    Uint32 arrayLayerCount = wgpuTextureGetDepthOrArrayLayers(texture->texture);
-
-    switch (texture->type) {
-    case SDL_GPU_TEXTURETYPE_2D:
-        dimension = WGPUTextureViewDimension_2D;
-        break;
-    case SDL_GPU_TEXTURETYPE_2D_ARRAY:
-        dimension = WGPUTextureViewDimension_2DArray;
-        break;
-    case SDL_GPU_TEXTURETYPE_3D:
-        dimension = WGPUTextureViewDimension_3D;
-        break;
-    case SDL_GPU_TEXTURETYPE_CUBE:
-        // if we're only making a texture view slice, we can't use the cube argument
-        dimension = depth < 0 ? WGPUTextureViewDimension_Cube : WGPUTextureViewDimension_2D;
-        break;
-    case SDL_GPU_TEXTURETYPE_CUBE_ARRAY:
-        dimension = depth < 0 ? WGPUTextureViewDimension_CubeArray : WGPUTextureViewDimension_2D;
-        break;
+    if (mipLevel >= 0 && (texture->type == SDL_GPU_TEXTURETYPE_CUBE || texture->type == SDL_GPU_TEXTURETYPE_CUBE_ARRAY)) {
+        // WebGPU exposes cube faces as 2D or 2D-array storage textures.
+        dimension = layer < 0 ? WGPUTextureViewDimension_2DArray : WGPUTextureViewDimension_2D;
     }
 
     WGPUTextureViewDescriptor desc = {
         .aspect = texture->aspect,
         .dimension = dimension,
-        .format = format,
+        .format = wgpuTextureGetFormat(texture->texture),
         .label = { 0 },
-        .usage = usages,
+        .usage = wgpuTextureGetUsage(texture->texture),
+        .baseArrayLayer = layer < 0 ? 0 : (Uint32)layer,
+        .arrayLayerCount = layer < 0 && texture->type != SDL_GPU_TEXTURETYPE_3D ? wgpuTextureGetDepthOrArrayLayers(texture->texture) : 1,
+        .baseMipLevel = mipLevel < 0 ? 0 : (Uint32)mipLevel,
+        .mipLevelCount = mipLevel < 0 ? wgpuTextureGetMipLevelCount(texture->texture) : 1,
     };
-
-    if (depth < 0) {
-        // create whole texture view
-        desc.arrayLayerCount = dimension == WGPUTextureViewDimension_2D || dimension == WGPUTextureViewDimension_3D ? 1 : arrayLayerCount;
-        desc.baseArrayLayer = 0;
-        desc.mipLevelCount = mipLevelCount;
-        desc.baseMipLevel = 0;
-    } else {
-        desc.arrayLayerCount = 1;
-        desc.baseArrayLayer = depth;
-        desc.mipLevelCount = 1;
-        desc.baseMipLevel = mipLevel;
-    }
 
     result = SDL_calloc(1, sizeof(*result));
 
     result->identifier = SDL_AtomicIncRef(&renderer->nextBindableResourceID);
     result->view = wgpuTextureCreateView(texture->texture, &desc);
+    result->dimension = dimension;
     result->parent = texture;
 
     return result;
@@ -3522,8 +3497,6 @@ static WebGPUTexture *WEBGPU_INTERNAL_CreateTexture(WebGPURenderer *renderer, co
     }
 
     if (createInfo->usage & (SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_WRITE | SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_SIMULTANEOUS_READ_WRITE)) {
-        // FIXME: Writable graphics storage textures can't have any other usages in WebGPU.
-        // We'll need to find a way around this.
         desc.usage |= WGPUTextureUsage_StorageBinding;
     }
 
@@ -3567,22 +3540,29 @@ static WebGPUTexture *WEBGPU_INTERNAL_CreateTexture(WebGPURenderer *renderer, co
         return NULL;
     }
 
-    // -1 signals that we want a texture view for all of the layers
-    texture->fullTextureView = WEBGPU_INTERNAL_CreateTextureView(renderer, texture, -1, 0);
+    texture->fullTextureView = WEBGPU_INTERNAL_CreateTextureView(renderer, texture, -1, -1);
 
-    if (createInfo->type == SDL_GPU_TEXTURETYPE_3D) {
-        // manually create view
-        WebGPUTextureView *textureView = WEBGPU_INTERNAL_CreateTextureView(renderer, texture, 0, 0);
-        WEBGPU_INTERNAL_InsertElementIntoArray(texture->textureViews, texture->textureViewCapacity,
-                                               texture->textureViewCount, WebGPUTextureView *, textureView);
-    } else {
-        for (int i = 0; i < desc.size.depthOrArrayLayers; i++) {
-            for (int j = 0; j < desc.mipLevelCount; j++) {
-                WebGPUTextureView *textureView = WEBGPU_INTERNAL_CreateTextureView(renderer, texture, i, j);
+    // Each 3D mip has one view spanning all of its depth slices.
+    const Uint32 layerCount = createInfo->type == SDL_GPU_TEXTURETYPE_3D ? 1 : desc.size.depthOrArrayLayers;
+    for (Uint32 layer = 0; layer < layerCount; ++layer) {
+        for (Uint32 mip = 0; mip < desc.mipLevelCount; ++mip) {
+            WebGPUTextureView *view = WEBGPU_INTERNAL_CreateTextureView(renderer, texture, layer, mip);
+            WEBGPU_INTERNAL_InsertElementIntoArray(texture->textureViews, texture->textureViewCapacity,
+                                                   texture->textureViewCount, WebGPUTextureView *, view);
+        }
+    }
 
-                WEBGPU_INTERNAL_InsertElementIntoArray(texture->textureViews, texture->textureViewCapacity,
-                                                       texture->textureViewCount, WebGPUTextureView *, textureView);
-            }
+    // A WebGPU storage view spans exactly one mip. Read-only binds have no
+    // mip selector, so they use mip zero. Compute writes can select any mip.
+    const bool storageRead = (createInfo->usage & (SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ)) != 0;
+    const bool computeWrite = (createInfo->usage & (SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE)) != 0;
+    if (layerCount > 1 && (storageRead || computeWrite)) {
+        const Uint32 mipCount = computeWrite ? desc.mipLevelCount : 1;
+        texture->layeredViewOffset = texture->textureViewCount;
+        for (Uint32 mip = 0; mip < mipCount; ++mip) {
+            WebGPUTextureView *view = WEBGPU_INTERNAL_CreateTextureView(renderer, texture, -1, mip);
+            WEBGPU_INTERNAL_InsertElementIntoArray(texture->textureViews, texture->textureViewCapacity,
+                                                   texture->textureViewCount, WebGPUTextureView *, view);
         }
     }
 
@@ -3847,7 +3827,7 @@ static bool WEBGPU_AcquireSwapchainTexture(SDL_GPUCommandBuffer *commandBuffer, 
     texture->format = windowData->shouldUseFallbackFormat ? SwapchainCompositionToFallbackSDLFormat[windowData->swapchainComposition]
                                                           : SwapchainCompositionToSDLFormat[windowData->swapchainComposition];
     texture->type = SDL_GPU_TEXTURETYPE_2D;
-    texture->fullTextureView = WEBGPU_INTERNAL_CreateTextureView(cmdBuf->renderer, texture, -1, 0);
+    texture->fullTextureView = WEBGPU_INTERNAL_CreateTextureView(cmdBuf->renderer, texture, -1, -1);
 
     SDL_SetAtomicInt(&texture->referenceCount, 0);
 
@@ -5514,9 +5494,10 @@ static void WEBGPU_BindVertexStorageTextures(SDL_GPUCommandBuffer *renderPass, U
     WebGPUCommandBuffer *cmdBuf = (WebGPUCommandBuffer *)renderPass;
 
     for (int i = 0; i < numBindings; i++) {
-        cmdBuf->vertexStageBinds.boundReadOnlyStorageTextures[i + firstSlot] = ((WebGPUTextureContainer *)storageTextures[i])->activeTexture->fullTextureView;
+        WebGPUTexture *texture = ((WebGPUTextureContainer *)storageTextures[i])->activeTexture;
+        cmdBuf->vertexStageBinds.boundReadOnlyStorageTextures[i + firstSlot] = texture->textureViews[texture->layeredViewOffset];
 
-        WEBGPU_INTERNAL_TrackTexture(cmdBuf, ((WebGPUTextureContainer *)storageTextures[i])->activeTexture);
+        WEBGPU_INTERNAL_TrackTexture(cmdBuf, texture);
     }
     cmdBuf->vertexStageBinds.samplerStorageBindGroupOutdated = true;
 }
@@ -5552,9 +5533,10 @@ static void WEBGPU_BindFragmentStorageTextures(SDL_GPUCommandBuffer *renderPass,
     WebGPUCommandBuffer *cmdBuf = (WebGPUCommandBuffer *)renderPass;
 
     for (int i = 0; i < numBindings; i++) {
-        cmdBuf->fragmentStageBinds.boundReadOnlyStorageTextures[i + firstSlot] = ((WebGPUTextureContainer *)storageTextures[i])->activeTexture->fullTextureView;
+        WebGPUTexture *texture = ((WebGPUTextureContainer *)storageTextures[i])->activeTexture;
+        cmdBuf->fragmentStageBinds.boundReadOnlyStorageTextures[i + firstSlot] = texture->textureViews[texture->layeredViewOffset];
 
-        WEBGPU_INTERNAL_TrackTexture(cmdBuf, ((WebGPUTextureContainer *)storageTextures[i])->activeTexture);
+        WEBGPU_INTERNAL_TrackTexture(cmdBuf, texture);
     }
     cmdBuf->fragmentStageBinds.samplerStorageBindGroupOutdated = true;
 }
@@ -5589,9 +5571,10 @@ static void WEBGPU_BindComputeStorageTextures(SDL_GPUCommandBuffer *commandBuffe
     WebGPUCommandBuffer *cmdBuf = (WebGPUCommandBuffer *)commandBuffer;
 
     for (int i = 0; i < numBindings; i++) {
-        cmdBuf->computeStageBinds.boundReadOnlyStorageTextures[i + firstSlot] = ((WebGPUTextureContainer *)storageTextures[i])->activeTexture->fullTextureView;
+        WebGPUTexture *texture = ((WebGPUTextureContainer *)storageTextures[i])->activeTexture;
+        cmdBuf->computeStageBinds.boundReadOnlyStorageTextures[i + firstSlot] = texture->textureViews[texture->layeredViewOffset];
 
-        WEBGPU_INTERNAL_TrackTexture(cmdBuf, ((WebGPUTextureContainer *)storageTextures[i])->activeTexture);
+        WEBGPU_INTERNAL_TrackTexture(cmdBuf, texture);
     }
     cmdBuf->computeStageBinds.samplerStorageBindGroupOutdated = true;
 }
@@ -5624,16 +5607,12 @@ static void WEBGPU_INTERNAL_BindStageReadWriteStorageTextures(WebGPUCommandBuffe
         }
 
         WebGPUTextureContainer *texture = (WebGPUTextureContainer *)bindings[i].texture;
-        Uint32 layer = bindings[i].layer;
-        if (layer == SDL_GPU_STORAGE_TEXTURE_ALL_LAYERS) {
-            if (texture->header.info.type != SDL_GPU_TEXTURETYPE_2D &&
-                texture->header.info.type != SDL_GPU_TEXTURETYPE_3D &&
-                texture->header.info.layer_count_or_depth > 1) {
-                SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "SDL_GPU_STORAGE_TEXTURE_ALL_LAYERS is not yet supported on WebGPU for multi-layer textures; binding layer 0");
-            }
-            layer = 0;
+        Uint32 index;
+        if (bindings[i].layer == SDL_GPU_STORAGE_TEXTURE_ALL_LAYERS) {
+            index = texture->activeTexture->layeredViewOffset + bindings[i].mip_level;
+        } else {
+            index = WEBGPU_INTERNAL_GetTextureViewIndex(bindings[i].layer, bindings[i].mip_level, texture->header.info.num_levels);
         }
-        Uint32 index = WEBGPU_INTERNAL_GetTextureViewIndex(layer, bindings[i].mip_level, texture->header.info.num_levels);
 
         (*views)[i] = texture->activeTexture->textureViews[index];
 
@@ -5833,7 +5812,7 @@ static bool WEBGPU_BeginRenderPass(
 
         switch (((WebGPUTextureContainer *)renderPassInfo->color_target_infos[i].texture)->activeTexture->type) {
         case SDL_GPU_TEXTURETYPE_3D:
-            colorAttachments[i].view = texture->fullTextureView->view;
+            colorAttachments[i].view = texture->textureViews[renderPassInfo->color_target_infos[i].mip_level]->view;
             break;
         case SDL_GPU_TEXTURETYPE_2D:
         case SDL_GPU_TEXTURETYPE_2D_ARRAY:

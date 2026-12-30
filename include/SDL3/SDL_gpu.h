@@ -278,6 +278,10 @@
  * list. Generally speaking, if you're using a modern browser you can use
  * WebGPU.
  *
+ * WebGPU storage texture views span one mip level. Read-only storage
+ * bindings expose mip level 0 and all array layers. In WGSL, declare
+ * read-only cube and cube array storage textures as `texture_storage_2d_array`.
+ *
  * The backend requires these WebGPU features to run:
  *
  * - `BGRA8UnormStorage`
@@ -2911,6 +2915,10 @@ typedef struct SDL_GPUStorageBufferReadWriteBinding
 /**
  * A structure specifying parameters for writable storage textures in a compute
  * or render pass.
+ *
+ * In WGSL, use `texture_storage_2d_array` for a 2D array, even when binding
+ * a single layer. For cube and cube array textures, use `texture_storage_2d`
+ * for one face and `texture_storage_2d_array` for all faces.
  *
  * \since This struct is available since SDL 3.2.0.
  *
