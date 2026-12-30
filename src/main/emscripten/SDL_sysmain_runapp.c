@@ -35,7 +35,7 @@ EMSCRIPTEN_KEEPALIVE int CallSDLEmscriptenMainFunction(int argc, char *argv[], S
 
 #ifdef SDL_EMSCRIPTEN_PERSISTENT_PATH_STRING
 EM_ASYNC_JS(void, EmscriptenMountPersistentStorage, (const char *path), {
-    const persistent_path = UTF8ToString(path);
+    const persistent_path = UTF8ToString(Number(path));
     FS.mkdirTree(persistent_path);
     FS.mount(IDBFS, { autoPersist: true }, persistent_path);
     await new Promise(resolve => FS.syncfs(true, function(err) {
@@ -56,6 +56,7 @@ int SDL_RunApp(int argc, char *argv[], SDL_main_func mainFunction, void * reserv
     //  can set them from a shell prompt on a desktop machine. Ignore all
     //  other params, in case the app wants to use them for something.
     MAIN_THREAD_EM_ASM({
+        const toPtr = ($1 === 8) ? BigInt : Number;
         var parms = new URLSearchParams(window.location.search);
         for (const [key, value] of parms) {
             if (key.startsWith("SDL_")) {
@@ -63,13 +64,13 @@ int SDL_RunApp(int argc, char *argv[], SDL_main_func mainFunction, void * reserv
                 var cvalue = stringToNewUTF8(value);
                 if ((ckey != 0) && (cvalue != 0)) {
                     //console.log("Setting SDL env var '" + key + "' to '" + value + "' ...");
-                    dynCall('iiii', $0, [ckey, cvalue, 1]);
+                    dynCall('ippi', $0, [ckey, cvalue, 1]);
                 }
-                _Emscripten_force_free(ckey);  // these must use free(), not SDL_free()!
-                _Emscripten_force_free(cvalue);
+                _Emscripten_force_free(toPtr(ckey));  // these must use free(), not SDL_free()!
+                _Emscripten_force_free(toPtr(cvalue));
             }
         }
-    }, SDL_setenv_unsafe);
+    }, SDL_setenv_unsafe, (int)sizeof(void *));
 
     #ifdef SDL_EMSCRIPTEN_PERSISTENT_PATH_STRING
     // With JSPI, wasm can only suspend while it was called through a promising
@@ -84,8 +85,9 @@ int SDL_RunApp(int argc, char *argv[], SDL_main_func mainFunction, void * reserv
     MAIN_THREAD_EM_ASM({
         const persistent_path = UTF8ToString($0);
         const argc = $1;
-        const argv = $2;
-        const mainFunction = $3;
+        const toPtr = ($4 === 8) ? BigInt : Number;
+        const argv = toPtr($2);
+        const mainFunction = toPtr($3);
         //console.log("SDL is automounting persistent storage to '" + persistent_path + "' ...please wait.");
         FS.mkdirTree(persistent_path);
         FS.mount(IDBFS, { autoPersist: true }, persistent_path);
@@ -95,7 +97,7 @@ int SDL_RunApp(int argc, char *argv[], SDL_main_func mainFunction, void * reserv
             }
             _CallSDLEmscriptenMainFunction(argc, argv, mainFunction);
         });
-    }, SDL_EMSCRIPTEN_PERSISTENT_PATH_STRING, argc, argv, mainFunction);
+    }, SDL_EMSCRIPTEN_PERSISTENT_PATH_STRING, argc, argv, mainFunction, (int)sizeof(void *));
 
     // we need to stop running code until FS.syncfs() finishes, but we need the runtime to not clean up.
     // The actual SDL_main/SDL_AppInit() will be called when the sync is done and things will pick back up where they were.
