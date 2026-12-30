@@ -437,7 +437,7 @@ static bool WIN_SetClipboardHDrop(SDL_VideoDevice *_this)
         return false;
     }
 
-    char *str = SDL_strdup(uri);
+    char *str = SDL_strndup(uri, clipboard_data_size);
     if (!str) {
         return false;
     }
@@ -467,7 +467,7 @@ static bool WIN_SetClipboardHDrop(SDL_VideoDevice *_this)
     ++len;
 
     // Allocate for the fill pass.
-    str = SDL_strdup(uri);
+    str = SDL_strndup(uri, clipboard_data_size);
     if (!str) {
         return false;
     }
