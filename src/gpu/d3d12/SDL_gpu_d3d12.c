@@ -8805,8 +8805,8 @@ static void D3D12_CopyTextureToBuffer(
     // FIXME: depth-stencil planes?
     destinationLocation.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     destinationLocation.PlacedFootprint.Footprint.Format = SDLToD3D12_TextureFormat[sourceContainer->header.info.format];
-    destinationLocation.PlacedFootprint.Footprint.Width = source->w;
-    destinationLocation.PlacedFootprint.Footprint.Height = source->h;
+    destinationLocation.PlacedFootprint.Footprint.Width = D3D12_INTERNAL_AlignToBlock(source->w, sourceContainer->header.info.format);
+    destinationLocation.PlacedFootprint.Footprint.Height = D3D12_INTERNAL_AlignToBlock(source->h, sourceContainer->header.info.format);
 
     // Footprints don't have a slice pitch, so copy slices separately if there is padding between them
     if (temporaryBuffer) {
@@ -8825,7 +8825,7 @@ static void D3D12_CopyTextureToBuffer(
     destinationLocation.PlacedFootprint.Footprint.Depth = slicesPerCopy;
 
     for (Uint32 sliceIndex = 0; sliceIndex < source->d; sliceIndex += slicesPerCopy) {
-        D3D12_BOX sourceBox = { source->x, source->y, source->z + sliceIndex, source->x + source->w, source->y + source->h, source->z + sliceIndex + slicesPerCopy };
+        D3D12_BOX sourceBox = { source->x, source->y, source->z + sliceIndex, source->x + destinationLocation.PlacedFootprint.Footprint.Width, source->y + destinationLocation.PlacedFootprint.Footprint.Height, source->z + sliceIndex + slicesPerCopy };
 
         if (temporaryBuffer) {
             destinationLocation.PlacedFootprint.Offset = sliceIndex * layout.alignedBytesPerSlice;
@@ -9001,8 +9001,8 @@ static void D3D12_CopyBufferToTexture(
     // FIXME: depth-stencil planes?
     sourceLocation.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     sourceLocation.PlacedFootprint.Footprint.Format = SDLToD3D12_TextureFormat[destinationContainer->header.info.format];
-    sourceLocation.PlacedFootprint.Footprint.Width = destination->w;
-    sourceLocation.PlacedFootprint.Footprint.Height = destination->h;
+    sourceLocation.PlacedFootprint.Footprint.Width = D3D12_INTERNAL_AlignToBlock(destination->w, destinationContainer->header.info.format);
+    sourceLocation.PlacedFootprint.Footprint.Height = D3D12_INTERNAL_AlignToBlock(destination->h, destinationContainer->header.info.format);
 
     // Footprints don't have a slice pitch, so copy slices separately if there is padding between them
     if (temporaryBuffer) {
