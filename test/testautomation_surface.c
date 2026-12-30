@@ -1618,7 +1618,10 @@ static int SDLCALL surface_testSurfaceNULLPixels(void *arg)
     /* Test scaling with NULL pixels */
     b = SDL_ScaleSurface(a, a->w * 2, a->h * 2, SDL_SCALEMODE_NEAREST);
     SDLTest_AssertCheck(b != NULL, "Verify result from SDL_ScaleSurface() with NULL pixels is not NULL");
-    SDLTest_AssertCheck(b->pixels == NULL, "Verify pixels from SDL_ScaleSurface() is NULL");
+    SDLTest_AssertCheck(b && b->pixels == NULL, "Verify nearest scaling preserves NULL pixels");
+    SDL_DestroySurface(b);
+    b = SDL_ScaleSurface(a, a->w * 2, a->h * 2, SDL_SCALEMODE_LINEAR);
+    SDLTest_AssertCheck(b && b->pixels == NULL, "Verify linear scaling preserves NULL pixels");
     SDL_DestroySurface(b);
     b = NULL;
 
@@ -2801,6 +2804,20 @@ static int SDLCALL surface_testScale(void *arg)
 
             SDL_DestroySurface(surface);
             SDL_DestroySurface(result);
+        }
+    }
+
+    /* A same-size copy must preserve HDR values even when alpha varies. */
+    {
+        float pixels[] = { 4.0f, 0.5f, 0.25f, 0.5f, 0.0f, 0.25f, 1.0f, 1.0f };
+        surface = SDL_CreateSurfaceFrom(2, 1, SDL_PIXELFORMAT_RGBA128_FLOAT, pixels, sizeof(pixels));
+        SDLTest_AssertCheck(surface != NULL, "Create a floating-point surface");
+        if (surface) {
+            result = SDL_ScaleSurface(surface, 2, 1, SDL_SCALEMODE_LINEAR);
+            SDLTest_AssertCheck(result && result->pixels && SDL_memcmp(result->pixels, pixels, sizeof(pixels)) == 0,
+                                "Verify linear scaling to the original size preserves both pixels");
+            SDL_DestroySurface(result);
+            SDL_DestroySurface(surface);
         }
     }
 
