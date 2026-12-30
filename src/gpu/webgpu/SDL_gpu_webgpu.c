@@ -229,6 +229,7 @@ const WGPUFeatureName WEBGPU_INTERNAL_RequiredFeatures[] = {
     WGPUFeatureName_CoreFeaturesAndLimits,
     // This one has 98%, and only because of Samsung's weird browser.
     WGPUFeatureName_DepthClipControl,
+    WGPUFeatureName_ClipDistances, // Only required when requested.
 };
 
 // These are features which we don't *need*, but they'd be really nice to have.
@@ -1718,41 +1719,31 @@ static bool WEBGPU_INTERNAL_GetSupportedFeatures(WGPUAdapter adapter, WGPUFeatur
 {
     WGPUFeatureName *features = NULL;
 
-    Uint32 featureCapacity = SDL_arraysize(WEBGPU_INTERNAL_RequiredFeatures) + SDL_arraysize(WEBGPU_INTERNAL_OptionalFeatures) + 1;
+    Uint32 featureCapacity = SDL_arraysize(WEBGPU_INTERNAL_RequiredFeatures) + SDL_arraysize(WEBGPU_INTERNAL_OptionalFeatures);
     Uint32 numFeatures = 0;
 
-    // We won't bother allocating a features array if _features is NULL
-    if (_features) {
-        features = SDL_calloc(featureCapacity, sizeof(*features));
+    if (_numFeatures) {
+        *_numFeatures = 0;
     }
-
-    if (clipDistances) {
-        if (!wgpuAdapterHasFeature(adapter, WGPUFeatureName_ClipDistances)) {
-            // NOTE: Not entirely sure we should assert here?
-            SDL_assert_release(!"WebGPU device does not support required ClipDistances feature!");
+    if (_features) {
+        *_features = NULL;
+        features = SDL_calloc(featureCapacity, sizeof(*features));
+        if (!features) {
+            return false;
         }
-
-        features[numFeatures++] = WGPUFeatureName_ClipDistances;
     }
 
     for (int i = 0; i < SDL_arraysize(WEBGPU_INTERNAL_RequiredFeatures); i++) {
+        if (WEBGPU_INTERNAL_RequiredFeatures[i] == WGPUFeatureName_ClipDistances && !clipDistances) {
+            continue;
+        }
         if (wgpuAdapterHasFeature(adapter, WEBGPU_INTERNAL_RequiredFeatures[i])) {
             if (features) {
                 features[numFeatures++] = WEBGPU_INTERNAL_RequiredFeatures[i];
             }
         } else {
-            SDL_LogError(SDL_LOG_CATEGORY_GPU, "WebGPU adapter does not support required feature \"%s\"!", WEBGPU_FeatureNameToString(WEBGPU_INTERNAL_RequiredFeatures[i]));
-
             SDL_free(features);
-
-            if (_features) {
-                *_features = NULL;
-            }
-            if (_numFeatures) {
-                *_numFeatures = 0;
-            }
-
-            return false;
+            return SDL_SetError("WebGPU adapter does not support required feature \"%s\"", WEBGPU_FeatureNameToString(WEBGPU_INTERNAL_RequiredFeatures[i]));
         }
     }
 
@@ -1808,7 +1799,6 @@ static void WEBGPU_INTERNAL_RequestDevice(WebGPURenderer *renderer)
     Uint32 numFeatures = 0;
 
     if (!WEBGPU_INTERNAL_GetSupportedFeatures(renderer->adapter, &features, &numFeatures, renderer->clipDistance, renderer->debugMode)) {
-        SDL_assert_release(!"WebGPU adapter does not support all required features!");
         return;
     }
 
@@ -1849,6 +1839,9 @@ static void WEBGPU_INTERNAL_RequestDevice(WebGPURenderer *renderer)
     }
 
     SDL_free(features);
+    if (!renderer->device) {
+        SDL_SetError("Failed to request a WebGPU device");
+    }
 }
 
 // This function is maybe named a bit badly, but this clears the 8 bytes of GPU memory for the start and end timestamp offsets.
@@ -6860,6 +6853,8 @@ static bool WEBGPU_PrepareDriver(SDL_VideoDevice *this, SDL_PropertiesID props)
     }
 
     if (!WEBGPU_INTERNAL_GetSupportedFeatures(adapter, NULL, NULL, clipDistances, debugMode)) {
+        // Selecting a backend replaces the error when no driver is suitable.
+        SDL_LogError(SDL_LOG_CATEGORY_GPU, "%s", SDL_GetError());
         goto fail;
     }
 
@@ -6903,30 +6898,25 @@ static SDL_GPUDevice *WEBGPU_CreateDevice(bool debugMode, bool preferLowPower, S
     renderer->destroyingSelfLock = SDL_CreateMutex();
     renderer->submittingCommandBufferLock = SDL_CreateMutex();
 
-    renderer->instance = wgpuCreateInstance(NULL);
+    if (!renderer->bindGroupHashTable || !renderer->destroyingSelfLock || !renderer->submittingCommandBufferLock) {
+        goto fail;
+    }
 
+    renderer->instance = wgpuCreateInstance(NULL);
     if (!renderer->instance) {
-        SDL_free(renderer);
-        return NULL;
+        SDL_SetError("Failed to create a WebGPU instance");
+        goto fail;
     }
 
     WEBGPU_INTERNAL_RequestAdapter(renderer->instance, &renderer->adapter, renderer->preferLowPower);
-
     if (!renderer->adapter) {
-        wgpuInstanceRelease(renderer->instance);
-
-        SDL_free(renderer);
-        return NULL;
+        SDL_SetError("Failed to request a WebGPU adapter");
+        goto fail;
     }
 
     WEBGPU_INTERNAL_RequestDevice(renderer);
-
     if (!renderer->device) {
-        wgpuAdapterRelease(renderer->adapter);
-        wgpuInstanceRelease(renderer->instance);
-
-        SDL_free(renderer);
-        return NULL;
+        goto fail;
     }
 
     renderer->queue = wgpuDeviceGetQueue(renderer->device);
@@ -6944,6 +6934,19 @@ static SDL_GPUDevice *WEBGPU_CreateDevice(bool debugMode, bool preferLowPower, S
     ASSIGN_DRIVER(WEBGPU)
 
     return result;
+
+fail:
+    if (renderer->adapter) {
+        wgpuAdapterRelease(renderer->adapter);
+    }
+    if (renderer->instance) {
+        wgpuInstanceRelease(renderer->instance);
+    }
+    SDL_DestroyMutex(renderer->submittingCommandBufferLock);
+    SDL_DestroyMutex(renderer->destroyingSelfLock);
+    SDL_DestroyHashTable(renderer->bindGroupHashTable);
+    SDL_free(renderer);
+    return NULL;
 }
 
 SDL_GPUBootstrap WebGPUDriver = {
