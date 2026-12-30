@@ -820,10 +820,6 @@ static bool Emscripten_SetWindowIcon(SDL_VideoDevice *_this, SDL_Window *window,
     remove_icons();
 
     for (int i = 0; images[i]; ++i) {
-        if (!images[i]) {
-            continue;
-        }
-
         SDL_IOStream *stream = SDL_IOFromDynamicMem();
         if (!stream) {
             continue;
@@ -855,7 +851,7 @@ static bool Emscripten_SetWindowIcon(SDL_VideoDevice *_this, SDL_Window *window,
             var url = URL.createObjectURL(blob);
 
             // Add favicon
-            link = document.createElement('link');
+            var link = document.createElement('link');
             link.rel = 'icon';
             link.href = url;
             link.type = 'image/png';
@@ -865,6 +861,7 @@ static bool Emscripten_SetWindowIcon(SDL_VideoDevice *_this, SDL_Window *window,
 
         SDL_CloseIO(stream);
     }
+    SDL_free(images);
 
     return true;
 }
